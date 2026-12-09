@@ -40,6 +40,8 @@ def main():
     a.add_argument("--limit", action="append", default=[])
     a.add_argument("--quota", type=int, default=20)
     a.add_argument("--no-id-token", action="store_true")
+    a.add_argument("--no-proxy-operation-mode", action="store_true",
+                   help="omit <ProxyOperationMode>MCP</ProxyOperationMode> (for pre-1-18-0-apigee-8 runtimes)")
     o = a.parse_args()
 
     tools = [t.strip() for t in o.tools.split(",") if t.strip()]
@@ -109,7 +111,8 @@ def main():
     steps = [("CORS-Allow", None),
              ("PP-MCP", 'request.verb != "OPTIONS"'),
              ("RF-MethodNotAllowed", f'request.verb != "OPTIONS" and not ({M} = "tools/list" or {M} = "tools/call" '
-                                     f'or {M} = "initialize" or {M} = "ping" or {M} StartsWith "notifications/")'),
+                                     f'or {M} = "initialize" or {M} = "ping" or {M} = "server/discover" '
+                                     f'or {M} StartsWith "notifications/")'),
              ("VA-VerifyAPIKey", TOOLS_ONLY),
              ("Q-Limit", TOOLS_ONLY)]
 
@@ -205,8 +208,9 @@ def main():
 </TargetEndpoint>
 """)
     pol = "\n".join(f"    <Policy>{n}</Policy>" for n in sorted(P))
+    pom_xml = "" if o.no_proxy_operation_mode else "  <ProxyOperationMode>MCP</ProxyOperationMode>\n"
     open(os.path.join(root, f"{o.name}.xml"), "w").write(f"""{H}<APIProxy revision="1" name="{o.name}">
-  <DisplayName>{o.name}</DisplayName>
+{pom_xml}  <DisplayName>{o.name}</DisplayName>
   <Description>MCP Tools Gateway scaffolded by the apigee-mcp-gateway skill</Description>
   <BasePaths>{o.basepath}</BasePaths>
   <Policies>

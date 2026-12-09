@@ -124,6 +124,20 @@ def _infer_from_description(desc: str, opts: dict) -> dict:
             opts["smart_routing"] = True
         if any(k in d for k in ("semantic cache", "similar question", "cache")):
             opts["semantic_cache"] = True
+        if any(k in d for k in ("cost", "chargeback", "billing", "budget", "spend", "rate card", "pricing")):
+            opts["cost"] = True
+        if any(k in d for k in ("budget", "spend cap", "dollar limit", "virtual key")):
+            opts["budget"] = True
+        if any(k in d for k in ("fallback", "failover", "resilience", "circuit break", "429")):
+            opts["fallback"] = True
+        if any(k in d for k in ("embedding", "rag", "vector")):
+            opts["embeddings"] = True
+        if any(k in d for k in ("responses api", "/v1/responses", "codex")):
+            opts["responses"] = True
+        if any(k in d for k in ("canary", "a/b", "a-b", "traffic split", "rollout")):
+            opts["canary"] = True
+        if any(k in d for k in ("trace", "otel", "opentelemetry", "observability", "langfuse")):
+            opts["trace_capture"] = True
 
     elif kind == "mcp":
         if not opts.get("backend_explicit"):
@@ -466,6 +480,71 @@ def build_recommendation(opts: dict) -> dict:
             "DataCapture (DC-ModelAnalytics + DC-FaultAnalytics)",
             "--analytics",
         ))
+
+        if opts.get("budget"):
+            cmd += ["--budget"]
+            rec.append(_item(
+                "Enforce per-team / virtual-key dollar spend caps (with soft warnings)",
+                "Tracks cumulative micro-dollar spend per developer/team, blocks calls with HTTP 429 once the budget is reached, and emits an 80% soft-warning header.",
+                "QC-EnforceBudgetLimit + RF-BudgetExceeded + QC-DeductBudget + JS-BudgetStatus",
+                "--budget (implies --cost)",
+            ))
+        elif opts.get("cost"):
+            cmd += ["--cost"]
+            rec.append(_item(
+                "Calculate per-request AI cost (input, output & context-cached tokens)",
+                "Prices every buffered and SSE call from a single environment KVM rate card (input, cachedInput, output USD/1M tokens), discounting cached prompt tokens, billing thinking tokens at the output rate, and charging $0 on semantic-cache hits.",
+                "KVM-GetModelRates + JS-CalculateCost + SSE inline costing + rate_card.json",
+                "--cost",
+            ))
+        else:
+            opt.append(_item(
+                "Per-request AI cost calculation & dollar spend caps (input, output & cached tokens)",
+                "Computes USD/micro-dollar cost per call from a KVM rate card and enforces hard/soft monthly dollar budgets per team or key.",
+                "KVM-GetModelRates + JS-CalculateCost + Budget Quota pair",
+                "--cost (or --budget)",
+            ))
+
+        if opts.get("fallback"):
+            cmd += ["--fallback-model", "gemini-3.6-flash"]
+            rec.append(_item(
+                "Automatic failover on upstream HTTP 429 / 5xx errors",
+                "Automatically retries rate-limited or failed LLM calls onto a fallback model without returning errors to your app.",
+                "TargetEndpoint <FaultRules> + SC-FallbackModel",
+                "--fallback-model gemini-3.6-flash",
+            ))
+        if opts.get("embeddings"):
+            cmd += ["--embeddings"]
+            rec.append(_item(
+                "OpenAI-compatible /v1/embeddings endpoint backed by Vertex AI",
+                "Lets RAG pipelines call /v1/embeddings with standard OpenAI SDKs using the same gateway key.",
+                "EmbeddingsFlow + embeddings-vertex-target",
+                "--embeddings",
+            ))
+        if opts.get("responses"):
+            cmd += ["--responses"]
+            rec.append(_item(
+                "OpenAI Responses API (/v1/responses) mediation",
+                "Supports modern OpenAI SDKs and coding agents using /v1/responses with full auto-routing, quotas, and costing.",
+                "ResponsesFlow + PrepResponses.js + FormatResponses.js",
+                "--responses",
+            ))
+        if opts.get("canary"):
+            cmd += ["--canary"]
+            rec.append(_item(
+                "Weighted canary / A-B model rollouts without redeploying",
+                "Splits traffic (e.g. 90/10) across model versions with sticky per-user bucketing driven by API product attributes.",
+                "JS-CanarySplit + routing.canary.rules",
+                "--canary",
+            ))
+        if opts.get("trace_capture"):
+            cmd += ["--trace-capture"]
+            rec.append(_item(
+                "Export AI telemetry (tokens, cost, fallback, router) to Cloud Trace / OpenTelemetry",
+                "Attaches structured AI attributes directly onto distributed traces for end-to-end latency and cost debugging.",
+                "TraceCapture (TC-AIGatewayTrace)",
+                "--trace-capture",
+            ))
 
         if opts.get("semantic_cache"):
             opt.append(_item(

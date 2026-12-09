@@ -121,102 +121,16 @@ Design checklist, KVM/backend-key snippets, and post-deploy REST test matrix: [a
 
 ---
 
-## When to Use This Skill
+## Official Documentation
+Always use **Apigee X** docs (`site:cloud.google.com/apigee`, **never** legacy `docs.apigee.com`):
+- Policies: `https://cloud.google.com/apigee/docs/api-platform/reference/policies/[policy-name]-policy`
+- Config / Variables / Conditions: `.../reference/{api-proxy-configuration-reference,variables-reference,conditions-reference}`
+- Vetted examples: `https://github.com/GoogleCloudPlatform/apigee-samples`
 
-Use this skill when the user is:
-- Building new API proxy bundles from scratch for API Management, AI Gateway, or Tools Gateway
-- Governing LLM traffic: token quotas, prompt token limits, Model Armor, semantic cache, monetization
-- Governing MCP tool calls: ParsePayload, per-tool API products, business-rule limits
-- Writing or configuring Apigee policies (security, mediation, traffic management, caching, integration)
-- Designing flow pipelines (PreFlow, conditional flows, PostFlow, PostClientFlow)
-- Configuring ProxyEndpoints, TargetEndpoints, or RouteRules
-- Implementing fault handling (FaultRules, DefaultFaultRule, RaiseFault)
-- Writing JavaScript callout code for Apigee proxies
-- Creating or consuming shared flows
-- Debugging proxy execution or policy errors
-- Reviewing existing proxy configurations for correctness or best practices
-- Asking about Apigee X policy behavior, flow variables, or conditions
+## Bundle Structure & Policy Naming
+`apiproxy/` contains `<ProxyName>.xml` (manifest), `proxies/default.xml`, `targets/default.xml`, `policies/<PREFIX>-<Purpose>.xml` (`name` attribute == filename), and `resources/{jsc,oas,java,xsl,properties}/`.
 
----
-
-## Consulting Official Documentation
-
-When you need to look up specific policy syntax, verify behavior, or find recent changes:
-- **Web search**: Use `site:cloud.google.com/apigee` to restrict results to official Apigee X docs
-- **Policy reference**: Fetch `https://cloud.google.com/apigee/docs/api-platform/reference/policies/[policy-name]-policy`
-- **Configuration reference**: Fetch `https://cloud.google.com/apigee/docs/api-platform/reference/api-proxy-configuration-reference`
-- **Flow variables**: Fetch `https://cloud.google.com/apigee/docs/api-platform/reference/variables-reference`
-- **Conditions**: Fetch `https://cloud.google.com/apigee/docs/api-platform/reference/conditions-reference`
-- **Vetted examples**: Browse `https://github.com/GoogleCloudPlatform/apigee-samples` for production patterns
-
-> [!IMPORTANT]
-> Do NOT use `docs.apigee.com` — that is legacy Apigee Edge documentation. Always use `cloud.google.com/apigee` for Apigee X.
-
----
-
-## API Proxy Bundle Quick Reference
-
-```text
-apiproxy/
-├── <ProxyName>.xml                # Root proxy definition (name + revision)
-├── proxies/                       # ProxyEndpoint definitions
-│   └── default.xml
-├── targets/                       # TargetEndpoint definitions
-│   └── default.xml
-├── policies/                      # All policy XML files
-│   ├── AM-SetHeaders.xml
-│   ├── EV-ExtractPath.xml
-│   ├── VAK-VerifyApiKey.xml
-│   └── ...
-└── resources/                     # Custom code and resources
-    ├── jsc/                       # JavaScript files
-    ├── java/                      # Java JAR files
-    └── xsl/                       # XSLT transformations
-```
-
-### Policy Naming Conventions
-
-Follow the `[Abbreviation]-[Purpose].xml` pattern:
-
-| Abbreviation | Policy Type | Example |
-|---|---|---|
-| **AM** | AssignMessage | `AM-SetHeaders.xml` |
-| **EV** | ExtractVariables | `EV-ExtractTokenUsage.xml` |
-| **SC** | ServiceCallout | `SC-CallBackend.xml` |
-| **RF** | RaiseFault | `RF-InvalidInput.xml` |
-| **FC** | FlowCallout | `FC-AuthSharedFlow.xml` |
-| **SA** | SpikeArrest | `SA-SpikeArrest.xml` |
-| **Q** | Quota | `Q-TokenQuota.xml` |
-| **RC** | ResponseCache | `RC-ResponseCache.xml` |
-| **LC** | LookupCache | `LC-GetCachedValue.xml` |
-| **PC** | PopulateCache | `PC-StoreValue.xml` |
-| **IC** | InvalidateCache | `IC-ClearCache.xml` |
-| **KVM** | KeyValueMapOperations | `KVM-GetConfig.xml` |
-| **JS** | JavaScript | `JS-RedactPII.xml` |
-| **JWT** | JWT policies | `JWT-VerifyToken.xml` |
-| **OAuth** | OAuthV2 | `OAuth-VerifyToken.xml` |
-| **VA** / **VAK** | VerifyAPIKey | `VAK-VerifyApiKey.xml` |
-| **ML** | MessageLogging | `ML-LogToCloud.xml` |
-| **DC** | DataCapture | `DC-CaptureMetrics.xml` |
-| **CORS** | CORS | `CORS-AllowOrigins.xml` |
-| **JTP** | JSONThreatProtection | `JTP-ValidatePayload.xml` |
-| **XTP** | XMLThreatProtection | `XTP-ValidateXML.xml` |
-| **OAS** | OASValidation | `OAS-ValidateRequest.xml` |
-| **QC** | Quota (cost/budget counter) | `QC-EnforceBudgetLimit.xml` |
-| **AE** | AccessEntity | `AE-CallerKey.xml` |
-| **DJWT** | DecodeJWT | `DJWT-ExtractUserIdentity.xml` |
-| **LTQ** | LLMTokenQuota | `LTQ-TokenEnforce.xml` / `LTQ-TokenCount.xml` |
-| **PTL** | PromptTokenLimit | `PTL-PromptTokenLimit.xml` |
-| **SUP** | SanitizeUserPrompt (Model Armor) | `SUP-UserPrompt.xml` |
-| **SMR** | SanitizeModelResponse (Model Armor) | `SMR-SanitizeModelResponse.xml` |
-| **SCL** | SemanticCacheLookup | `SCL-Semantic-Cache-Lookup.xml` |
-| **SCP** | SemanticCachePopulate | `SCP-Semantic-Cache-Populate.xml` |
-| **MLC** | MonetizationLimitsCheck | `MLC-EnforceMonetizationLimits.xml` |
-| **PP** | ParsePayload (MCP / JSON-RPC) | `PP-MCP.xml` |
-| **TC** | TraceCapture | `TC-GatewayTrace.xml` |
-| **PY** | PythonScript | `PY-Transform.xml` |
-
-See [proxy_bundle_anatomy.md](references/proxy_bundle_anatomy.md) for full details.
+Prefixes: `AM` AssignMessage · `EV` ExtractVariables · `SC` ServiceCallout · `RF` RaiseFault · `FC` FlowCallout · `SA` SpikeArrest · `Q`/`QC` Quota (request/budget) · `RC` ResponseCache · `LC`/`PC`/`IC` Lookup/Populate/InvalidateCache · `KVM` KeyValueMapOperations · `JS` JavaScript · `PY` PythonScript · `JWT`/`DJWT` Verify/Generate/DecodeJWT · `OAuth`/`OA` OAuthV2 · `VA`/`VAK` VerifyAPIKey · `ML` MessageLogging · `DC` DataCapture · `CORS` · `JTP`/`XTP` JSON/XMLThreatProtection · `OAS` OASValidation · `AE` AccessEntity · `AC` AccessControl · `LTQ` LLMTokenQuota · `PTL` PromptTokenLimit · `SUP`/`SMR` Model Armor · `SCL`/`SCP` SemanticCache · `MLC` MonetizationLimitsCheck · `PP` ParsePayload (MCP) · `TC` TraceCapture. See [proxy_bundle_anatomy.md](references/proxy_bundle_anatomy.md).
 
 ---
 
@@ -231,7 +145,7 @@ See [proxy_bundle_anatomy.md](references/proxy_bundle_anatomy.md) for full detai
 *Reference:* [proxy_bundle_anatomy.md](references/proxy_bundle_anatomy.md), [endpoints_and_routing.md](references/endpoints_and_routing.md)
 
 ### Phase 2: Design Flow Pipeline
-1. Map API operations to conditional flows using verb + path conditions.
+1. Map **each** distinct API route/operation to its **own** conditional `<Flow>` using verb + path conditions (e.g., `/low`, `/medium`, `/high` → 3 separate `<Flow>` blocks; never collapse multiple endpoints into one `<Flow>` with `or` / `JavaRegex` alternation or path-branching `<Step>` conditions).
 2. Place security policies in PreFlow (execute for every request).
 3. Place business logic in conditional flows (execute per operation).
 4. Place response headers and caching in PostFlow.
@@ -276,57 +190,11 @@ SanitizeModelResponse. For **MCP proxies**: ParsePayload → method allowlist �
 ## Flow Execution Model
 
 ```text
-CLIENT REQUEST
-     │
-     ▼
-┌─────────────────────────────────────────────────┐
-│  PROXY ENDPOINT                                 │
-│  ┌──────────┐  ┌────────────────┐  ┌─────────┐ │
-│  │ PreFlow  │→ │ Conditional    │→ │PostFlow │ │
-│  │ (Request)│  │ Flows (Request)│  │(Request)│ │
-│  └──────────┘  └────────────────┘  └─────────┘ │
-│                                                 │
-│  RouteRule evaluation → select TargetEndpoint   │
-└─────────────────────────────────────────────────┘
-     │
-     ▼
-┌─────────────────────────────────────────────────┐
-│  TARGET ENDPOINT                                │
-│  ┌──────────┐  ┌────────────────┐  ┌─────────┐ │
-│  │ PreFlow  │→ │ Conditional    │→ │PostFlow │ │
-│  │ (Request)│  │ Flows (Request)│  │(Request)│ │
-│  └──────────┘  └────────────────┘  └─────────┘ │
-└─────────────────────────────────────────────────┘
-     │
-     ▼
-  BACKEND SERVICE (request sent, response received)
-     │
-     ▼
-┌─────────────────────────────────────────────────┐
-│  TARGET ENDPOINT                                │
-│  ┌──────────┐  ┌─────────────────┐ ┌─────────┐ │
-│  │ PreFlow  │→ │ Conditional     │→│PostFlow │ │
-│  │(Response)│  │ Flows (Response)│ │(Response│ │
-│  └──────────┘  └─────────────────┘ └─────────┘ │
-└─────────────────────────────────────────────────┘
-     │
-     ▼
-┌─────────────────────────────────────────────────┐
-│  PROXY ENDPOINT                                 │
-│  ┌──────────┐  ┌─────────────────┐ ┌─────────┐ │
-│  │ PreFlow  │→ │ Conditional     │→│PostFlow │ │
-│  │(Response)│  │ Flows (Response)│ │(Response│ │
-│  └──────────┘  └─────────────────┘ └─────────┘ │
-└─────────────────────────────────────────────────┘
-     │
-     ▼
-CLIENT RESPONSE SENT
-     │
-     ▼
-┌─────────────────────────────────────────────────┐
-│  PostClientFlow (async — after response sent)   │
-│  Only: MessageLogging, FlowCallout              │
-└─────────────────────────────────────────────────┘
+Client Req ─▶ ProxyEndpoint (PreFlow → Conditional Flows → PostFlow) ─▶ RouteRule
+           ─▶ TargetEndpoint (PreFlow → Conditional Flows → PostFlow) ─▶ Backend
+Backend    ─▶ TargetEndpoint (PreFlow → Conditional Flows → PostFlow)
+           ─▶ ProxyEndpoint (PreFlow → Conditional Flows → PostFlow) ─▶ Client Resp
+           ─▶ PostClientFlow (async, ProxyEndpoint only: MessageLogging / FlowCallout)
 ```
 
 ---
@@ -395,7 +263,7 @@ What `validate_bundle.py` catches, beyond XML and reference checks:
 - `DataCapture` `default="{var}"`, which is recorded literally
 - Legacy or invalid AI syntax (`<CacheConfig>`, `<Source>` in the Sanitize policies, missing `<ModelArmor><TemplateName>`)
 - Conditions that reference `parsepayload.<name>.*` without a matching ParsePayload policy
-- Official best practices: bundle > 15 MB, default RouteRule not last / not unique, unreferenced resources,
+- Official best practices: bundle > 15 MB, default RouteRule not last / not unique, multiple distinct routes collapsed into a single conditional `<Flow>` (`or`, `JavaRegex` alternation, or path-branching `<Step>` conditions), over-broad `/**` wildcards in API product resources (use explicit named paths; `/*` only for dynamic IDs), unreferenced resources,
   ResponseCache populating non-200/non-GET responses or sharing a CacheResource, `httpClient` in JavaScript,
   PythonScript usage, ServiceCallout URLs whose protocol comes from a variable
 - Transport security: plaintext `http://` backends (except internal addresses), `IgnoreValidationErrors=true`,

@@ -75,16 +75,17 @@ curl -s $U "${H[@]}" -d '{"jsonrpc":"2.0","id":4,"method":"resources/list"}'   #
 Point an agent at it, for example in Gemini CLI `settings.json`:
 `"mcpServers": {"orders": {"httpUrl": "https://HOST/orders/mcp", "headers": {"x-apikey": "$SUPPORT_KEY"}}}`.
 
-## 1. Per-tool authorization: ParsePayload + API products
+## 1. Native MCP proxy mode & per-tool authorization
+- Declare **`<ProxyOperationMode>MCP</ProxyOperationMode>`** on `<APIProxy>` (`1-18-0-apigee-8+`, emitted by `scaffold_mcp_proxy.py`): Apigee recognizes the proxy as an MCP proxy regardless of its basepath and formats gateway responses as JSON-RPC 2.0 envelopes.
 - `ParsePayload` (`<PayloadType>JSON-RPC-2.0</PayloadType><Protocol>MCP</Protocol>`) sets
-  `parsepayload.PP-MCP.operation` = `tools/call/<tool>` or `tools/list`, plus `json-rpc.request.method/id/params.*`.
+  `parsepayload.PP-MCP.operation` = `tools/call/<tool>` or `tools/list`, plus `json-rpc.request.method/id/params.*`. As of `1-18-0-apigee-11`, `ParsePayload` also accepts `server/discover` and `notifications/roots/list_changed`.
 - API products use **`payloadOperationGroup`** with operations `tools/list` and `tools/call/<tool>`, each with its own quota.
   VerifyAPIKey then rejects any tool that is not in the caller's product. **Persona = product = tool set**.
 - `Quota` with `<UseQuotaConfigInAPIProduct stepName="VA-VerifyAPIKey">` applies the per-tool quota from the product.
 - Adding a tool to a persona is a **product change**, not a proxy change: `product-get` → edit → `product-apply`.
 
 ## 2. Protocol hygiene
-- **Allowlist methods** (`tools/list`, `tools/call`, `initialize`, `ping`, `notifications/*`). Reject everything else
+- **Allowlist methods** (`tools/list`, `tools/call`, `initialize`, `ping`, `server/discover`, `notifications/*`). Reject everything else
   with JSON-RPC `-32601` before the backend. Add `resources/*` / `prompts/*` only if the server implements them and
   products cover them.
 - **Keep the handshake keyless**: run VerifyAPIKey and Quota only on `tools/*`. Products define only tool operations,
@@ -111,6 +112,9 @@ Apigee can expose any OpenAPI-described proxy as an MCP server (tools generated 
 governance: register the spec in API hub, enable MCP, and protect it with API products listing the generated
 `tools/call/<operationId>` operations. Hand-built proxies (above) give full control over argument limits.
 Build the REST proxy itself with [`apigee-proxy-builder`](../apigee-proxy-builder/SKILL.md).
+
+- **Tool argument placement (Apigee X):** OpenAPI `in: header` parameters are sent as request headers, `in: cookie` parameters are sent in the `Cookie` header, and `in: query`/`in: path` remain in query/path (all still appear uniformly in the tool's `inputSchema`, percent-encoded per RFC 3986). **Cookie caveat:** supplying any `in: cookie` argument replaces the outgoing `Cookie` header with *only* declared cookie parameters — declare every cookie your backend requires. Redeploy existing MCP proxies to adopt this routing.
+- **Expanded tool capacity (Apigee X):** The previous fixed 1,000-tool per-org limit is removed; capacity is now size-bounded by OpenAPI spec file size, MCP proxy bundle size, and `tools/list` response size per hostname.
 
 ## 5. Observability
 `MessageLogging` in PostClientFlow with `parsepayload.PP-MCP.operation`, app, product, status and fault. Optional

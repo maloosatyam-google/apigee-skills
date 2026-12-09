@@ -24,6 +24,8 @@ Options
   --oas SPEC.(json|yaml)               copy spec to resources/oas, add OASValidation (body validation on),
                                        one conditional flow per operation + 404 for unknown paths,
                                        and API product operations per path
+  --paths LIST                         comma-separated named product paths when --oas is omitted (e.g. /items,/items/*;
+                                       avoids /** wildcard anti-pattern; use /* only for dynamic ID segments)
   --cache-ttl SECONDS                  ResponseCache for GET (after auth; key = request.uri)
   --shared-flow NAME                   FlowCallout to an existing shared flow at the start of the PreFlow (repeatable)
   --health                             unauthenticated GET /ping answered by the proxy (no target)
@@ -91,6 +93,7 @@ def main():
     a.add_argument("--jwt-quota", type=int, default=0)
     a.add_argument("--cors")
     a.add_argument("--oas")
+    a.add_argument("--paths", help="comma-separated named product paths when --oas is omitted (e.g. /items,/items/*)")
     a.add_argument("--cache-ttl", type=int, default=0)
     a.add_argument("--shared-flow", action="append", default=[])
     a.add_argument("--health", action="store_true")
@@ -567,8 +570,15 @@ def main():
             for p, m in operations:
                 by_path.setdefault(path_to_pattern(p), set()).add(m)
             ops = [{"resource": p, "methods": sorted(ms)} for p, ms in sorted(by_path.items())]
+        elif o.paths:
+            ops = [{"resource": p.strip(), "methods": ["GET", "POST", "PUT", "PATCH", "DELETE"]}
+                   for p in o.paths.split(",") if p.strip()]
         else:
-            ops = [{"resource": "/**", "methods": ["GET", "POST", "PUT", "PATCH", "DELETE"]}]
+            # Explicit root + single-segment dynamic ID path (never /** recursive wildcard anti-pattern)
+            ops = [
+                {"resource": "/", "methods": ["GET", "POST"]},
+                {"resource": "/*", "methods": ["GET", "PUT", "PATCH", "DELETE"]},
+            ]
         if o.health:
             ops.append({"resource": "/ping", "methods": ["GET"]})
         product = {

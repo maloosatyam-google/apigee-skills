@@ -25,7 +25,7 @@ description: "Mandatory security and governance rules for Apigee proxies, shared
 ## 2. Authentication & authorization
 - Every externally reachable path authenticates in the PreFlow (VerifyAPIKey, OAuthV2 VerifyAccessToken, VerifyJWT
   or VerifyIAM). Unauthenticated paths (CORS preflight, health, token, MCP handshake) are excluded explicitly and narrowly.
-- Entitlement lives in API products (operations, `llmOperationGroup`, `payloadOperationGroup`), least privilege per persona.
+- Entitlement lives in API products (operations, `llmOperationGroup`, `payloadOperationGroup`), least privilege per persona. **Never use catch-all `/**` in API product resources** — enumerate explicit named paths, and use single-segment `/*` **only** for dynamic path IDs (e.g., `/orders/*`, `/openai/deployments/*/chat/completions`).
 - Strip client credentials before the target.
 
 ## 3. Abuse protection

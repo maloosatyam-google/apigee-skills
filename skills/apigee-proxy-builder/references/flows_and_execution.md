@@ -96,6 +96,32 @@ Only the **first matching flow** executes. Flows are evaluated in XML document o
 
 **Key behavior:** Because only the first match executes, order matters. Place more specific paths before general ones. For example, `/users/*` should appear before a bare `/users` catch-all if you want ID-based routes to match first.
 
+### One `<Flow>` per Endpoint / Route (Mandatory Pattern)
+
+Always define **one dedicated conditional `<Flow>` for each distinct route/endpoint** (for example, `/low`, `/medium`, and `/high` must be 3 separate `<Flow>` blocks, not 1 combined `<Flow>`). Combining multiple endpoints into a single `<Flow>` via `or`, `JavaRegex` alternation (`^/(low|medium|high)$`), or path-branching `<Step>` conditions hides routes from the Apigee UI/outline, complicates per-endpoint policy changes, muddles Analytics flow metrics, and is flagged by `validate_bundle.py --strict`.
+
+```xml
+<!-- DO: separate <Flow> per route -->
+<Flow name="RouteLow">
+  <Condition>(proxy.pathsuffix MatchesPath "/low") and (request.verb = "POST")</Condition>
+  <Request><Step><Name>AM-SetLowConfig</Name></Step></Request>
+</Flow>
+<Flow name="RouteMedium">
+  <Condition>(proxy.pathsuffix MatchesPath "/medium") and (request.verb = "POST")</Condition>
+  <Request><Step><Name>AM-SetMediumConfig</Name></Step></Request>
+</Flow>
+<Flow name="RouteHigh">
+  <Condition>(proxy.pathsuffix MatchesPath "/high") and (request.verb = "POST")</Condition>
+  <Request><Step><Name>AM-SetHighConfig</Name></Step></Request>
+</Flow>
+
+<!-- DON'T: collapsing multiple endpoints into one <Flow> -->
+<!-- <Flow name="AllTiers">
+       <Condition>(proxy.pathsuffix MatchesPath "/low") or (proxy.pathsuffix MatchesPath "/medium") or (proxy.pathsuffix MatchesPath "/high")</Condition>
+       ...
+     </Flow> -->
+```
+
 ## PostFlow
 
 Always executes after conditional flows. Use for response headers, populating cache, or any processing that applies regardless of which conditional flow matched.

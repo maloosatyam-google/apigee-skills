@@ -137,18 +137,44 @@ class Scaffolds(Base):
         out = self.p("ai")
         py(AI, "--out", out, "--project", "p", "--token-quota", "--prompt-token-limit", "5000pm",
            "--armor-region", "us-central1", "--cache-region", "us-central1", "--index-endpoint-host", "h",
-           "--index-endpoint-id", "e", "--index-id", "i", "--claude", "--openai", "--analytics", "--auto-route")
+           "--index-endpoint-id", "e", "--index-id", "i", "--claude", "--openai", "--analytics", "--cost", "--auto-route")
         self.validate(out)
         xml = open(os.path.join(out, "apiproxy/proxies/default.xml")).read()
+        self.assertLess(xml.index("KVM-GetModelRates"), xml.index("JS-CalculateCost"))
+        self.assertLess(xml.index("EV-ModelResponse"), xml.index("JS-CalculateCost"))
+        self.assertLess(xml.index("JS-CalculateCost"), xml.index("AM-SetResponseHeaders"))
+        ev_model = open(os.path.join(out, "apiproxy/policies/EV-ModelResponse.xml")).read()
+        self.assertIn("cachedContentTokenCount", ev_model)
+        self.assertIn("thoughtsTokenCount", ev_model)
+        ev_oai = open(os.path.join(out, "apiproxy/policies/EV-OpenAIResponse.xml")).read()
+        self.assertIn("prompt_tokens_details.cached_tokens", ev_oai)
+        hdrs = open(os.path.join(out, "apiproxy/policies/AM-SetResponseHeaders.xml")).read()
+        self.assertIn("x-gateway-cached-tokens", hdrs)
+        self.assertIn("x-gateway-cost-usd", hdrs)
+        rc = json.load(open(os.path.join(out, "rate_card.json")))
+        self.assertIn("cachedInput", rc["gemini-3.6-flash"])
+        self.assertIn("cachedInput", rc["claude-haiku-5-5"])
+        self.assertIn("cachedInput", rc["default"])
         self.assertLess(xml.index('name="HealthProbe"'), xml.index('name="AutoRoutingFlow"'))
         self.assertLess(xml.index('name="ListModels"'), xml.index('name="AutoRoutingFlow"'))
-        self.assertLess(xml.index('name="AutoRoutingFlow"'), xml.index('name="LLMTokenQuotaFlow"'))
+        self.assertLess(xml.index('name="AutoRoutingFlow"'), xml.index('name="OpenAIAutoRoutingFlow"'))
+        self.assertLess(xml.index('name="OpenAIAutoRoutingFlow"'), xml.index('name="AzureOpenAIAutoRoutingFlow"'))
+        self.assertLess(xml.index('name="AzureOpenAIAutoRoutingFlow"'), xml.index('name="LLMTokenQuotaFlow"'))
         prod = json.load(open(os.path.join(out, "api_product.json")))
         models = [c["llmOperations"][0]["model"] for c in prod["llmOperationGroup"]["operationConfigs"]]
         self.assertIn("auto", models)
         self.assertTrue(all(len(c["llmOperations"]) == 1 for c in prod["llmOperationGroup"]["operationConfigs"]))
         self.assertEqual(prod["operationGroup"]["operationConfigs"][0]["apiSource"], "ai-gateway-v1")
-        self.assertIn("GET", prod["operationGroup"]["operationConfigs"][0]["operations"][0]["methods"])
+        og_ops = prod["operationGroup"]["operationConfigs"][0]["operations"]
+        og_by_res = {op["resource"]: op["methods"] for op in og_ops}
+        # operationGroup carries ONLY authenticated non-LLM routes (llmOperationGroup handles LLM routes directly)
+        self.assertEqual(og_by_res, {"/v1/messages/count_tokens": ["POST"], "/v1/models": ["GET"]})
+        llm_res = {c["llmOperations"][0]["resource"] for c in prod["llmOperationGroup"]["operationConfigs"]}
+        self.assertIn("/v1/chat/completions", llm_res)
+        self.assertIn("/v1/messages", llm_res)
+        self.assertIn("/openai/deployments/*/chat/completions", llm_res)
+        self.assertTrue(all("**" not in r for r in llm_res))
+        self.assertTrue(any(a["name"] == "routing.categories" for a in prod["attributes"]))
         self.assertTrue(any(a["name"] == "routing.model.coding" for a in prod["attributes"]))
         # Verify SSE targets, RouteRule ordering, EventFlow policies and streaming guards
         self.assertLess(xml.index('name="loopback"'), xml.index('name="openai-stream-target"'))
@@ -175,9 +201,14 @@ class Scaffolds(Base):
         self.assertIn("DC-ModelAnalytics", oai_st)
 
     def test_ai_gateway_minimal(self):
-        py(AI, "--out", self.p("ai"), "--project", "p")
-        self.validate(self.p("ai"))
+        out = self.p("ai")
+        py(AI, "--out", out, "--project", "p")
+        self.validate(out)
         self.assertTrue(os.path.isfile(self.p("ai", "apiproxy/targets/gemini-vertex-stream-target.xml")))
+        # Pure LLM product uses llmOperationGroup alone — no redundant operationGroup needed
+        prod = json.load(open(os.path.join(out, "api_product.json")))
+        self.assertNotIn("operationGroup", prod)
+        self.assertIn("llmOperationGroup", prod)
 
     def test_ai_gateway_no_sse_and_regional(self):
         out = self.p("ai_nosse")
@@ -188,6 +219,49 @@ class Scaffolds(Base):
         self.assertTrue(os.path.isfile(os.path.join(out, "apiproxy/policies/RF-StreamingNotSupported.xml")))
         route = open(os.path.join(out, "apiproxy/policies/AM-RouteGeminiTarget.xml")).read()
         self.assertIn("https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/", route)
+
+    def test_ai_gateway_custom_router_categories(self):
+        out = self.p("ai_cats")
+        py(AI, "--out", out, "--project", "p", "--openai", "--claude", "--auto-route",
+           "--router-categories", "low:simple lookups,medium:everyday tasks,high:complex coding")
+        self.validate(out)
+        prod = json.load(open(os.path.join(out, "api_product.json")))
+        attrs = {a["name"]: a["value"] for a in prod["attributes"]}
+        self.assertEqual(attrs["routing.categories"], "low,medium,high")
+        self.assertEqual(attrs["routing.fallback_category"], "high")
+        self.assertIn("routing.model.low", attrs)
+        self.assertIn("routing.model.medium", attrs)
+        self.assertIn("routing.model.high", attrs)
+        prep_xml = open(os.path.join(out, "apiproxy/policies/JS-PrepRouterRequest.xml")).read()
+        self.assertIn("<Property name=\"categories\">low,medium,high</Property>", prep_xml)
+
+    def test_ai_gateway_enterprise_parity(self):
+        out = self.p("ai_ent")
+        py(AI, "--out", out, "--project", "p", "--token-quota", "--claude", "--openai", "--analytics",
+           "--budget", "--fallback-model", "gemini-3.6-flash",
+           "--external-providers", "openai,anthropic-1p,mistral,deepseek,azure",
+           "--embeddings", "--responses", "--canary", "--trace-capture", "--auto-route")
+        self.validate(out)
+        xml = open(os.path.join(out, "apiproxy/proxies/default.xml")).read()
+        for tok in ("QC-EnforceBudgetLimit", "RF-BudgetExceeded", "QC-DeductBudget", "JS-BudgetStatus",
+                    "KVM-GetExternalProviderKeys", "JS-CanarySplit", "JS-SelectExternalProvider",
+                    'name="EmbeddingsFlow"', 'name="ResponsesFlow"', "JS-FormatResponses", "TC-AIGatewayTrace"):
+            self.assertIn(tok, xml)
+        for tgt in ("embeddings-vertex-target", "external-openai-target", "external-openai-stream-target",
+                    "external-anthropic-target", "external-anthropic-stream-target",
+                    "external-mistral-target", "external-deepseek-target", "external-azure-target"):
+            self.assertTrue(os.path.isfile(os.path.join(out, f"apiproxy/targets/{tgt}.xml")), f"missing {tgt}")
+        gem_t = open(os.path.join(out, "apiproxy/targets/gemini-vertex-target.xml")).read()
+        self.assertIn("FallbackOn429Or5xx", gem_t)
+        self.assertIn("SC-FallbackModel", gem_t)
+        ext_kvm = open(os.path.join(out, "apiproxy/policies/KVM-GetExternalProviderKeys.xml")).read()
+        self.assertIn('assignTo="private.provider_openai_key"', ext_kvm)
+        self.assertNotIn("InitialEntries", ext_kvm)
+        prod = json.load(open(os.path.join(out, "api_product.json")))
+        attrs = {a["name"]: a["value"] for a in prod["attributes"]}
+        self.assertEqual(attrs["developer.budget.limit"], "100000000")
+        self.assertEqual(attrs["routing.fallback_model"], "gemini-3.6-flash")
+        self.assertIn("routing.canary.rules", attrs)
 
     def test_mcp(self):
         out = self.p("mcp")
@@ -264,13 +338,137 @@ sm=run(J+'/StreamMetrics.js',Object.assign(sm,{"response.event.current.data":JSO
 assert.strictEqual(sm["flow.stream_done"],"true"); assert.strictEqual(sm["flow.thoughtsTokenCount"],"4"); assert.strictEqual(sm["flow.responseText"],"Hi!");
 sm=run(J+'/StreamMetrics.js',Object.assign(sm,{"response.event.current.data":"data: [DONE]"}));
 assert.strictEqual(sm["flow.stream_done"],"false");
+// Cost calculation (CalculateCost.js): uncached input, context-cached input, output + thinking, semantic-cache hit, KVM errors
+const card=JSON.stringify({
+  "gemini-3.6-flash":{input:2.0,cachedInput:0.2,output:10.0,tier:"medium"},
+  "claude-haiku-5-5":{input:1.0,cachedInput:0.1,output:5.0,tier:"medium"},
+  "default":{input:1.5,cachedInput:0.15,output:6.0,tier:"medium"}
+});
+// 1. Uncached + context-cached input + output + thinking tokens
+let cc1=run(J+'/CalculateCost.js',{"flow.target_model":"gemini-3.6-flash","flow.promptTokenCount":"100000","flow.cachedTokenCount":"80000","flow.candidatesTokenCount":"8000","flow.thoughtsTokenCount":"2000","flow.totalTokenCount":"10","flow.model_rates_json":card});
+const exp1=((20000*2.0)+(80000*0.2)+(10000*10.0))/1e6;
+assert.strictEqual(cc1["flow.tx_cost_usd"],exp1.toFixed(6));
+assert.strictEqual(cc1["flow.tx_cost_micros"],String(Math.round(exp1*1e6)));
+assert.strictEqual(cc1["flow.candidatesTokenCount"],"10000");
+assert.strictEqual(cc1["flow.totalTokenCount"],"110000");
+assert.strictEqual(cc1["flow.cost_source"],"kvm");
+// 2. Clamp cachedTokens <= promptTokens (never negative input cost)
+let cc2=run(J+'/CalculateCost.js',{"flow.model":"gemini-3.6-flash","flow.promptTokenCount":"1000","flow.cachedTokenCount":"5000","flow.candidatesTokenCount":"0","flow.model_rates_json":card});
+assert.strictEqual(cc2["flow.cachedTokenCount"],"1000");
+assert.strictEqual(cc2["flow.tx_cost_usd"],((1000*0.2)/1e6).toFixed(6));
+// 3. Semantic-cache hit costs exact $0 / 0 micros (no 1-micro floor)
+let cc3=run(J+'/CalculateCost.js',{"flow.model":"gemini-3.6-flash","flow.promptTokenCount":"10000","flow.candidatesTokenCount":"5000","flow.cached":"true","flow.model_rates_json":card});
+assert.strictEqual(cc3["flow.tx_cost_usd"],"0.000000");
+assert.strictEqual(cc3["flow.tx_cost_micros"],"0");
+// 4. Tiny non-zero real call floors at 1 micro-dollar; @version suffix stripped; unknown model uses default
+let cc4=run(J+'/CalculateCost.js',{"flow.target_model":"claude-haiku-5-5@20251001","flow.promptTokenCount":"1","flow.candidatesTokenCount":"0","flow.model_rates_json":card});
+assert.strictEqual(cc4["flow.tx_cost_micros"],"1");
+let ccDef=run(J+'/CalculateCost.js',{"flow.model":"unlisted-model","flow.promptTokenCount":"1000000","flow.cachedTokenCount":"0","flow.candidatesTokenCount":"0","flow.model_rates_json":card});
+assert.strictEqual(ccDef["flow.tx_cost_usd"],"1.500000");
+// 5. Missing or malformed KVM rate card never guesses a price
+let ccMiss=run(J+'/CalculateCost.js',{"flow.model":"gemini-3.6-flash","flow.promptTokenCount":"1000"});
+assert.ok(ccMiss["flow.cost_source"].indexOf("unavailable:")===0); assert.strictEqual(ccMiss["flow.tx_cost_usd"],undefined);
+let ccBad=run(J+'/CalculateCost.js',{"flow.model":"gemini-3.6-flash","flow.model_rates_json":"{bad json"});
+assert.ok(ccBad["flow.cost_source"].indexOf("unavailable:")===0); assert.strictEqual(ccBad["flow.tx_cost_micros"],undefined);
+// 6. FormatClaudeResponse.js maps cache_read_input_tokens + cache_creation_input_tokens into Gemini usageMetadata
+let fcCache=run(J+'/FormatClaudeResponse.js',{"flow.convert_claude_to_gemini_resp":"true","response.content":JSON.stringify({content:[{type:"text",text:"Hi"}],stop_reason:"end_turn",usage:{input_tokens:200,cache_read_input_tokens:800,cache_creation_input_tokens:50,output_tokens:50}})});
+let fcJson=JSON.parse(fcCache["response.content"]);
+assert.strictEqual(fcCache["flow.promptTokenCount"],"1050"); assert.strictEqual(fcCache["flow.cachedTokenCount"],"800");
+assert.strictEqual(fcJson.usageMetadata.promptTokenCount,1050); assert.strictEqual(fcJson.usageMetadata.cachedContentTokenCount,800);
+// 7. SSE stream costing in StreamMetrics.js (Gemini + OpenAI) and FormatClaudeStream.js (Anthropic)
+let smCost=run(J+'/StreamMetrics.js',{"flow.target_model":"gemini-3.6-flash","flow.model_rates_json":card,"response.event.current.data":JSON.stringify({candidates:[{content:{parts:[{text:"ok"}]},finishReason:"STOP"}],usageMetadata:{promptTokenCount:100000,cachedContentTokenCount:80000,candidatesTokenCount:8000,thoughtsTokenCount:2000,totalTokenCount:110000}})});
+assert.strictEqual(smCost["flow.cachedTokenCount"],"80000"); assert.strictEqual(smCost["flow.tx_cost_usd"],exp1.toFixed(6));
+let oaiStreamCost=run(J+'/StreamMetrics.js',{"flow.model":"gemini-3.6-flash","flow.model_rates_json":card,"response.event.current.data":JSON.stringify({usage:{prompt_tokens:100000,prompt_tokens_details:{cached_tokens:80000},completion_tokens:10000,total_tokens:110000}})});
+assert.strictEqual(oaiStreamCost["flow.cachedTokenCount"],"80000"); assert.strictEqual(oaiStreamCost["flow.tx_cost_usd"],exp1.toFixed(6));
+let clStream={"flow.convert_claude_to_gemini_resp":"true","flow.target_model":"claude-haiku-5-5@20251001","flow.model_rates_json":card};
+clStream=run(J+'/FormatClaudeStream.js',Object.assign(clStream,{"response.event.current.data":JSON.stringify({type:"message_start",message:{model:"claude-haiku-5-5",usage:{input_tokens:20000,cache_read_input_tokens:80000,cache_creation_input_tokens:0}}})}));
+clStream=run(J+'/FormatClaudeStream.js',Object.assign(clStream,{"response.event.current.data":JSON.stringify({type:"message_delta",delta:{stop_reason:"end_turn"},usage:{output_tokens:10000}})}));
+const expClaude=((20000*1.0)+(80000*0.1)+(10000*5.0))/1e6;
+assert.strictEqual(clStream["flow.cachedTokenCount"],"80000"); assert.strictEqual(clStream["flow.tx_cost_usd"],expClaude.toFixed(6));
+assert.strictEqual(JSON.parse(clStream["response.event.current.data"]).usageMetadata.cachedContentTokenCount,80000);
 JSON.parse(run(J+'/PrepRouterRequest.js',{"flow.userPrompt":"x"})["flow.routerBody"]);
+// 8. Dynamic routing categories (from API product attributes) + OpenAI-style "model":"auto" routing (Gemini & Claude)
+let dynPrep=run(J+'/PrepRouterRequest.js',{"flow.userPrompt":"write sql","verifyapikey.VA-VerifyAPIKey.apiproduct.routing.categories":"low,medium,high","verifyapikey.VA-VerifyAPIKey.apiproduct.routing.category_descriptions":JSON.stringify({low:"trivial",medium:"standard",high:"hard"})});
+let dynBody=JSON.parse(dynPrep["flow.routerBody"]);
+assert.deepStrictEqual(dynBody.generationConfig.responseSchema.properties.category.enum,["low","medium","high"]);
+assert.strictEqual(dynPrep["flow.router_categories"],"low,medium,high");
+let epOai=run(J+'/ExtractPrompt.js',{"proxy.pathsuffix":"/v1/chat/completions","request.content":JSON.stringify({model:"auto",messages:[{role:"user",content:"hi"}]})});
+assert.strictEqual(epOai["flow.client_format"],"openai"); assert.strictEqual(epOai["flow.quota_model"],"auto");
+// OpenAI "model":"auto" routed to Gemini stays on target_provider="openai" and NormalizeOpenAIRequest rewrites model="auto"
+let arOaiGem=run(J+'/AutoRouting.js',{"flow.client_format":"openai","flow.router_categories":"low,medium,high","routerResponse.content":JSON.stringify({candidates:[{content:{parts:[{text:'{"category":"low","confidence":0.93}'}]}}]}),"verifyapikey.VA-VerifyAPIKey.apiproduct.routing.model.low":"gemini-3.5-flash-lite"},{defaultModel:"gemini-3.6-flash"});
+assert.strictEqual(arOaiGem["flow.target_provider"],"openai"); assert.strictEqual(arOaiGem["flow.model"],"gemini-3.5-flash-lite"); assert.strictEqual(arOaiGem["flow.auto_routed"],"true"); assert.strictEqual(arOaiGem["flow.router_confidence"],"0.93");
+let normAuto=run(J+'/NormalizeOpenAIRequest.js',Object.assign(arOaiGem,{"request.content":JSON.stringify({model:"auto",messages:[{role:"user",content:"hi"}]})}),{defaultModel:"gemini-3.6-flash"});
+assert.strictEqual(JSON.parse(normAuto["request.content"]).model,"google/gemini-3.5-flash-lite");
+// OpenAI "model":"auto" routed to Claude switches to anthropic + converts OpenAI <-> Claude (buffered + SSE)
+let arOaiCl=run(J+'/AutoRouting.js',{"flow.client_format":"openai","flow.router_categories":"low,medium,high","routerResponse.content":JSON.stringify({candidates:[{content:{parts:[{text:'{"category":"high","confidence":0.88}'}]}}]}),"verifyapikey.VA-VerifyAPIKey.apiproduct.routing.model.high":"claude-opus-5-5"},{defaultModel:"gemini-3.6-flash"});
+assert.strictEqual(arOaiCl["flow.target_provider"],"anthropic"); assert.strictEqual(arOaiCl["flow.convert_claude_to_openai_resp"],"true");
+let clReqOai=run(J+'/ClaudeRequestPrep.js',{"flow.client_format":"openai","flow.model":"claude-opus-5-5","request.content":JSON.stringify({model:"auto",messages:[{role:"developer",content:"Be concise"},{role:"user",content:"Solve"}],max_completion_tokens:512})});
+let clReqJson=JSON.parse(clReqOai["request.content"]);
+assert.strictEqual(clReqJson.system,"Be concise"); assert.strictEqual(clReqJson.max_tokens,512); assert.strictEqual(clReqJson.messages.length,1);
+let clRespOai=run(J+'/FormatClaudeResponse.js',{"flow.convert_claude_to_openai_resp":"true","flow.model":"claude-opus-5-5","response.content":JSON.stringify({id:"msg_1",model:"claude-opus-5-5",content:[{type:"text",text:"Done"}],stop_reason:"end_turn",usage:{input_tokens:100,cache_read_input_tokens:400,output_tokens:25}})});
+let clRespJson=JSON.parse(clRespOai["response.content"]);
+assert.strictEqual(clRespJson.object,"chat.completion"); assert.strictEqual(clRespJson.choices[0].message.content,"Done"); assert.strictEqual(clRespJson.usage.prompt_tokens,500); assert.strictEqual(clRespJson.usage.prompt_tokens_details.cached_tokens,400);
+let clStOai={"flow.convert_claude_to_openai_resp":"true","flow.model":"claude-opus-5-5"};
+clStOai=run(J+'/FormatClaudeStream.js',Object.assign(clStOai,{"response.event.current.data":JSON.stringify({type:"message_start",message:{model:"claude-opus-5-5",usage:{input_tokens:10,cache_read_input_tokens:40}}})}));
+assert.strictEqual(clStOai["response.event.current.content"],"");
+clStOai=run(J+'/FormatClaudeStream.js',Object.assign(clStOai,{"response.event.current.data":JSON.stringify({type:"content_block_delta",delta:{type:"text_delta",text:"Hi"}})}));
+assert.strictEqual(JSON.parse(clStOai["response.event.current.data"]).object,"chat.completion.chunk");
+assert.strictEqual(JSON.parse(clStOai["response.event.current.data"]).choices[0].delta.content,"Hi");
+clStOai=run(J+'/FormatClaudeStream.js',Object.assign(clStOai,{"response.event.current.data":JSON.stringify({type:"message_delta",delta:{stop_reason:"end_turn"},usage:{output_tokens:7}})}));
+assert.strictEqual(JSON.parse(clStOai["response.event.current.data"]).usage.prompt_tokens_details.cached_tokens,40);
+assert.ok(clStOai["response.event.current.content"].indexOf("data: [DONE]")!==-1);
+// 9. OpenAI tools / tool_calls / role:"tool" <-> Anthropic tools / tool_use / tool_result (buffered + SSE)
+let oaiToolReq=run(J+'/ClaudeRequestPrep.js',{"flow.client_format":"openai","flow.model":"claude-opus-5-5","request.content":JSON.stringify({
+  model:"claude-opus-5-5",
+  messages:[
+    {role:"user",content:"Weather in NYC?"},
+    {role:"assistant",content:null,tool_calls:[{id:"call_1",type:"function",function:{name:"get_weather",arguments:'{"city":"NYC"}'}}]},
+    {role:"tool",tool_call_id:"call_1",content:"72F sunny"}
+  ],
+  tools:[{type:"function",function:{name:"get_weather",description:"Weather lookup",parameters:{type:"object",properties:{city:{type:"string"}}}}}],
+  tool_choice:{type:"function",function:{name:"get_weather"}}
+})});
+let oaiToolBody=JSON.parse(oaiToolReq["request.content"]);
+assert.strictEqual(oaiToolBody.tools[0].name,"get_weather"); assert.strictEqual(oaiToolBody.tool_choice.type,"tool");
+assert.strictEqual(oaiToolBody.messages[1].content[0].type,"tool_use"); assert.strictEqual(oaiToolBody.messages[2].content[0].type,"tool_result");
+let oaiToolResp=run(J+'/FormatClaudeResponse.js',{"flow.convert_claude_to_openai_resp":"true","flow.model":"claude-opus-5-5","response.content":JSON.stringify({id:"msg_t",model:"claude-opus-5-5",content:[{type:"tool_use",id:"toolu_1",name:"get_weather",input:{city:"NYC"}}],stop_reason:"tool_use",usage:{input_tokens:20,output_tokens:10}})});
+let oaiToolRespJson=JSON.parse(oaiToolResp["response.content"]);
+assert.strictEqual(oaiToolRespJson.choices[0].finish_reason,"tool_calls");
+assert.strictEqual(oaiToolRespJson.choices[0].message.tool_calls[0].function.name,"get_weather");
+let oaiToolSt={"flow.convert_claude_to_openai_resp":"true","flow.model":"claude-opus-5-5"};
+oaiToolSt=run(J+'/FormatClaudeStream.js',Object.assign(oaiToolSt,{"response.event.current.data":JSON.stringify({type:"content_block_start",content_block:{type:"tool_use",id:"toolu_9",name:"get_weather"}})}));
+assert.strictEqual(JSON.parse(oaiToolSt["response.event.current.data"]).choices[0].delta.tool_calls[0].function.name,"get_weather");
+oaiToolSt=run(J+'/FormatClaudeStream.js',Object.assign(oaiToolSt,{"response.event.current.data":JSON.stringify({type:"content_block_delta",delta:{type:"input_json_delta",partial_json:'{"city":"NYC"}'}})}));
+assert.strictEqual(JSON.parse(oaiToolSt["response.event.current.data"]).choices[0].delta.tool_calls[0].function.arguments,'{"city":"NYC"}');
+// 10. BudgetStatus, PrepFallback, CanarySplit, Embeddings, Responses API, and External Providers
+let bs=run(J+'/BudgetStatus.js',{"ratelimit.QC-DeductBudget.used.count":"85000000","verifyapikey.VA-VerifyAPIKey.apiproduct.developer.budget.limit":"100000000","verifyapikey.VA-VerifyAPIKey.apiproduct.developer.budget.warn_pct":"80"});
+assert.strictEqual(bs["flow.budget_used_usd"],"85.000000"); assert.strictEqual(bs["flow.budget_remaining_usd"],"15.000000"); assert.strictEqual(bs["flow.budget_warning"],"true");
+let fb=run(J+'/PrepFallback.js',{"flow.client_format":"openai","response.status.code":"429","request.content":JSON.stringify({model:"claude-opus-5-5",messages:[{role:"user",content:"hi"}]})},{fallbackModel:"gemini-3.6-flash"});
+assert.strictEqual(fb["flow.fallback_used"],"true"); assert.strictEqual(fb["flow.fallback_reason"],"upstream_429"); assert.strictEqual(JSON.parse(fb["flow.fallback_body"]).model,"google/gemini-3.6-flash");
+let cn=run(J+'/CanarySplit.js',{"flow.model":"gemini-3.6-flash","request.header.x-canary-key":"user-1","verifyapikey.VA-VerifyAPIKey.apiproduct.routing.canary.rules":JSON.stringify({"gemini-3.6-flash":[{model:"gemini-3.8-flash",weight:100}]})});
+assert.strictEqual(cn["flow.model"],"gemini-3.8-flash"); assert.strictEqual(cn["flow.canary_bucket"],"canary:gemini-3.8-flash");
+let embReq=run(J+'/PrepEmbeddings.js',{"request.content":JSON.stringify({model:"text-embedding-3-small",input:["hello","world"],dimensions:256})},{defaultEmbeddingModel:"text-embedding-005"});
+assert.strictEqual(embReq["flow.embedding_model"],"text-embedding-005");
+assert.strictEqual(JSON.parse(embReq["request.content"]).instances.length,2);
+let embResp=run(J+'/FormatEmbeddings.js',{"flow.embedding_model":"text-embedding-005","response.content":JSON.stringify({predictions:[{embeddings:{values:[0.1,0.2],statistics:{token_count:4}}}]})});
+assert.strictEqual(JSON.parse(embResp["response.content"]).data[0].embedding.length,2); assert.strictEqual(JSON.parse(embResp["response.content"]).usage.prompt_tokens,4);
+let respReq=run(J+'/PrepResponses.js',{"request.content":JSON.stringify({model:"auto",instructions:"Be brief",input:"Hi",max_output_tokens:128})},{defaultModel:"gemini-3.6-flash"});
+assert.strictEqual(respReq["flow.is_responses_api"],"true"); assert.strictEqual(JSON.parse(respReq["request.content"]).messages.length,2);
+let respFmt=run(J+'/FormatResponses.js',{"response.content":JSON.stringify({id:"chatcmpl-9",model:"gemini-3.6-flash",choices:[{message:{role:"assistant",content:"Hello!"}}],usage:{prompt_tokens:10,completion_tokens:3,total_tokens:13,prompt_tokens_details:{cached_tokens:4}}})});
+let respOut=JSON.parse(respFmt["response.content"]);
+assert.strictEqual(respOut.object,"response"); assert.strictEqual(respOut.output[0].content[0].text,"Hello!"); assert.strictEqual(respOut.usage.input_tokens_details.cached_tokens,4);
+let extSel=run(J+'/SelectExternalProvider.js',{"flow.raw_model":"openai/gpt-5.4","flow.model":"openai/gpt-5.4"},{enabledProviders:"openai,mistral,deepseek,anthropic-1p,azure"});
+assert.strictEqual(extSel["flow.target_provider"],"ext-openai"); assert.strictEqual(extSel["flow.target_model"],"gpt-5.4");
+let extPrep=run(J+'/PrepExternalRequest.js',{"flow.target_provider":"ext-openai","flow.target_model":"gpt-5.4","flow.is_streaming":"true","request.content":JSON.stringify({model:"openai/gpt-5.4",messages:[{role:"user",content:"hi"}]})});
+assert.strictEqual(JSON.parse(extPrep["request.content"]).model,"gpt-5.4"); assert.strictEqual(JSON.parse(extPrep["request.content"]).stream_options.include_usage,true);
 console.log("ok");
 """
 
     def test_generated_js(self):
         out = self.p("ai")
-        py(AI, "--out", out, "--project", "p", "--claude", "--openai", "--auto-route", "--token-quota")
+        py(AI, "--out", out, "--project", "p", "--claude", "--openai", "--auto-route", "--token-quota",
+           "--budget", "--fallback-model", "gemini-3.6-flash", "--canary", "--embeddings", "--responses",
+           "--external-providers", "openai,anthropic-1p,mistral,deepseek,azure")
         h = self.p("h.js")
         open(h, "w").write(self.HARNESS)
         run("node", h, os.path.join(out, "apiproxy/resources/jsc"))
@@ -377,11 +575,11 @@ class ValidatorCatchesBugs(Base):
         prod_path = os.path.join(out, "api_product.json")
         prod = json.load(open(prod_path))
         prod["llmOperationGroup"]["operationConfigs"][0]["llmOperations"].append(
-            {"resource": "/**", "methods": ["POST"], "model": "gemini-3.5-pro"}
+            {"resource": "/models/gemini-3.5-pro:generateContent", "methods": ["POST"], "model": "gemini-3.5-pro"}
         )
-        prod["operationGroup"]["operationConfigs"].append(
-            {"apiSource": "other-proxy-without-llm", "operations": [{"resource": "/**", "methods": ["POST"]}]}
-        )
+        prod["operationGroup"] = {"operationConfigs": [
+            {"apiSource": "other-proxy-without-llm", "operations": [{"resource": "/v1/models", "methods": ["GET"]}]}
+        ]}
         json.dump(prod, open(prod_path, "w"))
         r = py(VALIDATE, out, "--strict", ok=False)
         self.assertIn("expressions.parser.RegexRequired", r.stdout)
@@ -431,6 +629,175 @@ class ValidatorBestPractices(Base):
         self.assertIn("URL protocol cannot come from a variable", r.stdout)
         self.assertIn("not referenced by any policy", r.stdout)
         self.assertIn("httpClient", r.stdout)
+
+    def test_one_conditional_flow_per_route(self):
+        # 1. Separate <Flow> per route (/low, /medium, /high) + version-prefix/action aliases pass --strict
+        ok_dir = self.p("ai_separate_flows")
+        py(AI, "--out", ok_dir, "--project", "p", "--token-quota", "--openai", "--auto-route")
+        py(EDIT, "add-flow", ok_dir, "RouteLow",
+           "--condition", '(proxy.pathsuffix MatchesPath "/low") and (request.verb = "POST")',
+           "--before", "LLMTokenQuotaFlow")
+        py(EDIT, "add-flow", ok_dir, "RouteMedium",
+           "--condition", 'proxy.pathsuffix JavaRegex "^(/v1)?/medium:(generateContent|streamGenerateContent)$"',
+           "--before", "LLMTokenQuotaFlow")
+        py(EDIT, "add-flow", ok_dir, "RouteHigh",
+           "--condition", '(proxy.pathsuffix MatchesPath "/high") and (request.verb = "POST")',
+           "--before", "LLMTokenQuotaFlow")
+        self.validate(ok_dir)
+
+        # 2. Combined <Flow> with `or` across /low, /medium, /high fails --strict
+        or_dir = self.p("ai_combined_or")
+        py(AI, "--out", or_dir, "--project", "p")
+        py(EDIT, "add-flow", or_dir, "TieredRoutes",
+           "--condition", '(proxy.pathsuffix MatchesPath "/low") or (proxy.pathsuffix MatchesPath "/medium") or (proxy.pathsuffix MatchesPath "/high")')
+        r1 = py(VALIDATE, or_dir, "--strict", ok=False)
+        self.assertIn("combines multiple distinct paths", r1.stdout)
+        self.assertIn("separate conditional <Flow>", r1.stdout)
+
+        # 3. Combined <Flow> with JavaRegex alternation (both grouped and top-level) fails --strict
+        rx_dir = self.p("ai_combined_regex")
+        py(AI, "--out", rx_dir, "--project", "p")
+        py(EDIT, "add-flow", rx_dir, "TieredRegex",
+           "--condition", 'proxy.pathsuffix JavaRegex "^/(low|medium|high)$"')
+        py(EDIT, "add-flow", rx_dir, "TieredTopPipe",
+           "--condition", 'proxy.pathsuffix JavaRegex "^/low$|^/medium$|^/high$"')
+        r2 = py(VALIDATE, rx_dir, "--strict", ok=False)
+        self.assertIn("TieredRegex", r2.stdout)
+        self.assertIn("TieredTopPipe", r2.stdout)
+        self.assertIn("matches multiple routes via regex alternation", r2.stdout)
+
+        # 4. Single <Flow> dispatching across /low, /medium, /high via Step conditions fails --strict
+        step_dir = self.p("ai_step_branch")
+        py(AI, "--out", step_dir, "--project", "p")
+        py(EDIT, "add-flow", step_dir, "TieredSteps", "--condition", 'request.verb = "POST"')
+        py(EDIT, "attach", step_dir, "AM-InitCacheStatus", "--flow", "TieredSteps", "--phase", "Request",
+           "--condition", 'proxy.pathsuffix MatchesPath "/low"')
+        py(EDIT, "attach", step_dir, "AM-InitCacheStatus", "--flow", "TieredSteps", "--phase", "Request",
+           "--condition", 'proxy.pathsuffix MatchesPath "/medium"')
+        py(EDIT, "attach", step_dir, "AM-InitCacheStatus", "--flow", "TieredSteps", "--phase", "Request",
+           "--condition", 'proxy.pathsuffix MatchesPath "/high"')
+        r3 = py(VALIDATE, step_dir, "--strict", ok=False)
+        self.assertIn("branches across multiple paths", r3.stdout)
+        self.assertIn("separate conditional <Flow>", r3.stdout)
+
+    def test_product_double_wildcard_flagged(self):
+        # 1. Explicit named paths + single-segment /* for dynamic IDs pass --strict
+        ok_api = self.p("api_paths")
+        py(API, "--out", ok_api, "--name", "items-v1", "--basepath", "/items/v1",
+           "--target", "https://t", "--paths", "/items,/items/*")
+        self.validate(ok_api)
+        prod = json.load(open(os.path.join(ok_api, "api_product.json")))
+        self.assertEqual([o["resource"] for o in prod["operationGroup"]["operationConfigs"][0]["operations"]],
+                         ["/items", "/items/*"])
+
+        # 2. Recursive wildcard /** in operationGroup or llmOperationGroup fails --strict
+        bad_og = self.p("bad_og.json")
+        json.dump({
+            "name": "bad-og",
+            "environments": ["dev"],
+            "operationGroup": {"operationConfigs": [{
+                "apiSource": "items-v1",
+                "operations": [{"resource": "/**", "methods": ["GET", "POST"]}],
+            }]},
+        }, open(bad_og, "w"))
+        r1 = py(VALIDATE, bad_og, "--strict", ok=False)
+        self.assertIn("recursive wildcard '**'", r1.stdout)
+
+        bad_llm = self.p("bad_llm.json")
+        json.dump({
+            "name": "bad-llm",
+            "environments": ["dev"],
+            "llmOperationGroup": {"operationConfigs": [{
+                "apiSource": "ai-gw",
+                "llmOperations": [{"resource": "/**", "methods": ["POST"], "model": "gemini-3.6-flash"}],
+            }]},
+        }, open(bad_llm, "w"))
+        r2 = py(VALIDATE, bad_llm, "--strict", ok=False)
+        self.assertIn("recursive wildcard '**'", r2.stdout)
+
+    def test_proxy_operation_mode_llm_response_and_sse_lifecycle(self):
+        # 1. AI gateway scaffold emits <ProxyOperationMode defaultFormat="...">LLM</ProxyOperationMode>,
+        #    PostClientFlow SSE lifecycle vars, and optional <KeepAlive> + <ErrorEvent> (passing --strict even with 4 Steps)
+        ai_dir = self.p("ai_pom_sse")
+        py(AI, "--out", ai_dir, "--project", "p", "--openai", "--token-quota", "--analytics",
+           "--armor-region", "us-central1", "--sse-keepalive", "15", "--sse-error-event")
+        self.validate(ai_dir)
+        manifest = open(os.path.join(ai_dir, "apiproxy/ai-gateway-v1.xml")).read()
+        self.assertIn('<ProxyOperationMode defaultFormat="OPENAI_CHAT_COMPLETIONS">LLM</ProxyOperationMode>', manifest)
+        ml = open(os.path.join(ai_dir, "apiproxy/policies/ML-CloudLogging.xml")).read()
+        for v in ("response.event.stream.state", "response.event.stream.content.length",
+                  "response.event.processed.count", "response.event.stream.keepalive.count", "llmresponse.source"):
+            self.assertIn(v, ml)
+        tgt = open(os.path.join(ai_dir, "apiproxy/targets/gemini-vertex-stream-target.xml")).read()
+        self.assertIn('<KeepAlive interval="15">: keepalive</KeepAlive>', tgt)
+        self.assertIn("<ErrorEvent>", tgt)
+
+        # Gemini-only defaults to GEMINI_GENERATE_CONTENT; --no-proxy-operation-mode omits element
+        ai_gem = self.p("ai_gem")
+        py(AI, "--out", ai_gem, "--project", "p")
+        self.validate(ai_gem)
+        self.assertIn('<ProxyOperationMode defaultFormat="GEMINI_GENERATE_CONTENT">LLM</ProxyOperationMode>',
+                      open(os.path.join(ai_gem, "apiproxy/ai-gateway-v1.xml")).read())
+        ai_no_pom = self.p("ai_no_pom")
+        py(AI, "--out", ai_no_pom, "--project", "p", "--no-proxy-operation-mode")
+        self.validate(ai_no_pom)
+        self.assertNotIn("ProxyOperationMode", open(os.path.join(ai_no_pom, "apiproxy/ai-gateway-v1.xml")).read())
+
+        # 2. MCP gateway scaffold emits <ProxyOperationMode>MCP</ProxyOperationMode> and allows server/discover
+        mcp_dir = self.p("mcp_pom")
+        py(MCP, "--out", mcp_dir, "--name", "orders-mcp", "--basepath", "/orders/mcp",
+           "--target", "https://orders.run.app/mcp", "--tools", "getOrder")
+        self.validate(mcp_dir)
+        self.assertIn("<ProxyOperationMode>MCP</ProxyOperationMode>",
+                      open(os.path.join(mcp_dir, "apiproxy/orders-mcp.xml")).read())
+        self.assertIn('server/discover',
+                      open(os.path.join(mcp_dir, "apiproxy/proxies/default.xml")).read())
+
+        # 3. Validator rejects bad <ProxyOperationMode>, bad <LLMResponse>, inline RaiseFault <LLMResponse>,
+        #    and misplaced/invalid <KeepAlive> / <ErrorEvent>
+        bad_dir = self.p("bad_pom")
+        py(AI, "--out", bad_dir, "--project", "p")
+        mf = os.path.join(bad_dir, "apiproxy/ai-gateway-v1.xml")
+        mf_txt = open(mf).read()
+        with open(mf, "w") as fh:
+            fh.write(mf_txt.replace(
+                '<ProxyOperationMode defaultFormat="GEMINI_GENERATE_CONTENT">LLM</ProxyOperationMode>',
+                '<ProxyOperationMode defaultFormat="BOGUS_FMT">MVP</ProxyOperationMode>',
+            ))
+        rf_path = os.path.join(bad_dir, "apiproxy/policies/RF-BadInline.xml")
+        with open(rf_path, "w") as fh:
+            fh.write(
+                '<RaiseFault name="RF-BadInline"><FaultResponse><LLMResponse><Message>x</Message></LLMResponse></FaultResponse></RaiseFault>'
+            )
+        am_path = os.path.join(bad_dir, "apiproxy/policies/AM-BadLLMResp.xml")
+        with open(am_path, "w") as fh:
+            fh.write(
+                '<AssignMessage name="AM-BadLLMResp"><AssignTo type="response"/>'
+                '<LLMResponse><FinishReason>bogus</FinishReason><StatusCode>999</StatusCode></LLMResponse></AssignMessage>'
+            )
+        t_path = os.path.join(bad_dir, "apiproxy/targets/gemini-vertex-stream-target.xml")
+        t_txt = open(t_path).read()
+        with open(t_path, "w") as fh:
+            fh.write(t_txt.replace(
+                "<EventFlow name=\"EventFlow\" content-type=\"text/event-stream\">\n    <Response>",
+                "<EventFlow name=\"EventFlow\" content-type=\"text/event-stream\">\n    <Response>\n      <KeepAlive interval=\"0\">bad</KeepAlive>",
+                1,
+            ))
+        t_buf = os.path.join(bad_dir, "apiproxy/targets/gemini-vertex-target.xml")
+        t_buf_txt = open(t_buf).read()
+        with open(t_buf, "w") as fh:
+            fh.write(t_buf_txt.replace(
+                "<Response/>", "<Response><ErrorEvent>misplaced</ErrorEvent></Response>", 1
+            ))
+        r = py(VALIDATE, bad_dir, ok=False)
+        self.assertIn("unsupported value 'MVP'", r.stdout)
+        self.assertIn("only supported for LLM mode", r.stdout)
+        self.assertIn("inline <LLMResponse>", r.stdout)
+        self.assertIn("missing required <Message>", r.stdout)
+        self.assertIn("FinishReason", r.stdout)
+        self.assertIn("HTTP status code", r.stdout)
+        self.assertIn("positive integer interval", r.stdout)
+        self.assertIn("<ErrorEvent> is only valid inside <EventFlow><Response>", r.stdout)
 
 
 class SecurityHardening(Base):
@@ -897,7 +1264,7 @@ class PlainEnglishAdvisor(Base):
     def test_describe_and_recommended_scaffolds_validate(self):
         cases = [
             ("api", ["--describe", "React web app calling our Cloud Run orders service with caching", "--oas", SPEC]),
-            ("ai", ["--describe", "Team using Claude Code and Copilot with safety checks and smart auto-route", "--project", "p"]),
+            ("ai", ["--describe", "Team using Claude Code and Copilot with safety checks, cost tracking and smart auto-route", "--project", "p"]),
             ("mcp", ["--describe", "Expose our Cloud Run MCP tool server to agents with refund limits"]),
             ("shared-flow", ["--describe", "Reusable security shared rule across all APIs"]),
         ]

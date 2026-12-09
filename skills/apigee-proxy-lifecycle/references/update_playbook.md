@@ -5,7 +5,8 @@
 - [ ] Change is in the right layer (product / KVM / target server / shared flow / bundle)
 - [ ] New policies registered in the manifest and attached exactly once in the intended flow/phase
 - [ ] Security order intact: auth before anything that costs money or touches data
-- [ ] Conditions parenthesized; new conditional flows ordered before broader ones
+- [ ] Conditions parenthesized; one conditional `<Flow>` per distinct route/endpoint (never collapse multiple paths into one `<Flow>`); new conditional flows ordered before broader ones
+- [ ] API products enumerate explicit named resource paths (never `/**`; use `/*` only for dynamic IDs)
 - [ ] `validate_bundle.py --strict` passes; `apigee_ctl.py diff` shows only the intended change
 - [ ] Rollback revision noted (printed by `update`)
 
@@ -25,11 +26,12 @@
 ### AI Gateway proxy
 | Change | Steps |
 |---|---|
-| Allow a new model | product: add an `llmOperationGroup.operationConfigs[]` entry (`/models/<m>:*`, `model: <m>`, `llmTokenQuota`) → `product-apply`. Proxy change only for a new provider |
-| Change auto-routing map | product attributes `routing.model.<category>` → `product-apply` (no redeploy) |
+| Allow a new model | verify exact model ID & pricing in [provider_docs_and_pricing.md](../../apigee-ai-gateway/references/provider_docs_and_pricing.md) → product: add a 1-entity `llmOperationGroup.operationConfigs[]` entry (`/models/<m>:*`, `model: <m>`, `llmTokenQuota`) → `product-apply` + update KVM `rate_card.json`. Proxy change only for a new provider |
+| Add custom / tiered routes (e.g. `/low`, `/medium`, `/high`) | create **one conditional `<Flow>` per route** (`bundle_edit.py add-flow RouteLow --condition '(proxy.pathsuffix MatchesPath "/low") and (request.verb = "POST")' --before LLMTokenQuotaFlow`, repeat for each route — never merge routes into one flow), attach per-route model assignment + `LTQ-TokenEnforce` (if token quota is enabled), and ensure the API product covers the paths/models |
+| Change auto-routing categories or model map | update API product attributes `routing.categories`, `routing.category_descriptions`, `routing.fallback_category`, and `routing.model.<category>` → `product-apply` (no proxy redeploy) |
 | Add Model Armor | create templates → add `SUP-UserPrompt` (PreFlow, after VerifyAPIKey) + `SMR-SanitizeModelResponse` (PostFlow) → redeploy with an SA that has `roles/modelarmor.user` |
 | Add token quota | add BOTH `LTQ-TokenEnforce` (conditional flow(s), request) and `LTQ-TokenCount` (PostFlow response) with identical Identifier/LLMModelSource/SharedName; product `llmTokenQuota` |
-| Update rate card | `kvm-put ai-gateway-config rate-card - --env ENV < rate_card.json` (no redeploy; mind the KVM cache expiry) |
+| Update rate card | verify live `input` / `cachedInput` / `output` USD/1M rates in [provider_docs_and_pricing.md](../../apigee-ai-gateway/references/provider_docs_and_pricing.md), then `kvm-put ai-gateway-config rate-card - --env ENV < rate_card.json` (no redeploy; mind the KVM cache expiry) |
 
 ### MCP proxy
 | Change | Steps |

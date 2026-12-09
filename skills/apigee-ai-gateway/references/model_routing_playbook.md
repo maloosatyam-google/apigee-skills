@@ -45,44 +45,107 @@ The client calls `POST /ai/v1/models/{model}:generateContent`.
   `"anthropic_version": "vertex-2023-10-16"`, with no `model` field.
 - To keep **one client contract** (Gemini shape), convert the request (`contents` → `messages`) in a TargetEndpoint
   JavaScript. Convert the response back (`content[].text` → `candidates[].content.parts`,
-  `usage.input_tokens/output_tokens` → `usageMetadata.*`) in the **target response** flow. Token quota, cost,
+  `usage.input_tokens + cache_read_input_tokens + cache_creation_input_tokens` → `usageMetadata.promptTokenCount`,
+  `usage.cache_read_input_tokens` → `usageMetadata.cachedContentTokenCount`, `usage.output_tokens` → `usageMetadata.candidatesTokenCount`)
+  in the **target response** flow. Token quota, input/cached/output cost calculation,
   Model Armor response screening and caching then work without provider-specific branches.
 - Vertex reports Claude `modelVersion` as `claude-x-y-YYYYMMDD` (hyphen), while the request uses `@YYYYMMDD`. Never
   copy `modelVersion` into the variable that LLMTokenQuota keys on.
 
-## 3. Auto routing (`/auto`) driven by API product attributes
+## 3. Auto routing (`/models/auto` & OpenAI `"model": "auto"`) with dynamic categories
 
 ```text
-/auto request ─▶ (cache miss) LTQ enforce ─▶ KVM-GetRouterCredentials (private.*)
-             ─▶ AM-PrepRouterRequest (new message "routerRequest", prompt via {escapeJSON(flow.userPrompt)})
-             ─▶ SC-ModelRouter (ServiceCallout, timeout 2500 ms, continueOnError=true)
-             ─▶ JS-AutoRouting: category → verifyapikey.VA-VerifyAPIKey.apiproduct.routing.model.<category>
-                                fallback routing.model.general → flow.target_model / flow.target_provider
+/models/auto:*  OR  POST /v1/chat/completions {"model":"auto"}  OR  /openai/deployments/auto/chat/completions
+  ─▶ (cache miss, one <Flow> per route) LTQ enforce (flow.quota_model = "auto")
+  ─▶ JS-PrepRouterRequest (reads routing.categories + routing.category_descriptions from API product
+                           and builds classifier prompt + JSON responseSchema enum dynamically)
+  ─▶ SC-ModelRouter (ServiceCallout, timeout 3000 ms, continueOnError=true)
+  ─▶ JS-AutoRouting: category → verifyapikey.VA-VerifyAPIKey.apiproduct.routing.model.<category>
+                     fallback routing.model.<fallback_category> → flow.model / flow.target_provider
 ```
 
-Product attributes (per persona):
+Product attributes (adopt or create any category taxonomy per persona — no proxy redeploy needed):
 ```json
+{"name":"routing.categories","value":"coding,deep_reasoning,simple,general"},
+{"name":"routing.category_descriptions","value":"{\"coding\":\"writing or debugging code\",\"deep_reasoning\":\"multi-step analysis\",\"simple\":\"short factual Q&A\",\"general\":\"everything else\"}"},
+{"name":"routing.fallback_category","value":"general"},
 {"name":"routing.model.coding","value":"claude-opus-5-5"},
 {"name":"routing.model.deep_reasoning","value":"gemini-3.1-pro-preview"},
 {"name":"routing.model.simple","value":"gemini-3.5-flash-lite"},
 {"name":"routing.model.general","value":"gemini-3.6-flash"}
 ```
 
+Want complexity tiers (`low,medium,high`) or domain categories (`sql,legal,support,general`)? Either scaffold with `--auto-route --router-categories "low:simple lookups,medium:everyday tasks,high:complex coding or reasoning"` or update `routing.categories`, `routing.category_descriptions`, `routing.fallback_category`, and `routing.model.<cat>` directly on the API product (`apigee_ctl.py product-apply`).
+
 The classifier can be any fast model or service, such as a small Gemini Flash-Lite call with a JSON
 response schema, or a dedicated router API.
 
 Rules:
-- Put the routing chain in a **conditional flow** (`proxy.pathsuffix MatchesPath "/auto*"`), not in the PreFlow.
+- Put the routing chain in **separate conditional flows per route** (never merge paths into one `<Flow>`):
+  - `AutoRoutingFlow`: `proxy.pathsuffix JavaRegex "^(/v1beta|/v1)?/models/auto:.*"`
+  - `OpenAIAutoRoutingFlow`: `(proxy.pathsuffix JavaRegex "^(/v1)?/chat/completions$") and (flow.quota_model = "auto")`
+  - `AzureOpenAIAutoRoutingFlow`: `proxy.pathsuffix MatchesPath "/openai/deployments/auto/chat/completions"`
   Conditional flows run after the PreFlow, so on a semantic-cache hit the router is never called. Routing before
   the lookup costs a full classifier round trip and does not change the key, because the key is the prompt only.
-- Only the **first** matching conditional flow runs. Order specific flows (for example a token-limit demo on one
-  model) before `/auto`, and remember that `flow.model` still equals `auto` when flows are selected.
+- **OpenAI-style auto routing (`"model": "auto"`):**
+  - Track `flow.client_format = "openai"` in `ExtractPrompt.js`.
+  - When `JS-AutoRouting` selects a **Gemini** model for an OpenAI caller, keep `flow.target_provider = "openai"` (Vertex's `/endpoints/openapi/chat/completions` endpoint) and have `NormalizeOpenAIRequest.js` replace `"model": "auto"` with `"google/<routed_model>"` using `flow.auto_routed === "true"`.
+  - When `JS-AutoRouting` selects a **Claude** model for an OpenAI caller, set `flow.target_provider = "anthropic"` and `flow.convert_claude_to_openai_resp = "true"` so `ClaudeRequestPrep.js` / `FormatClaudeResponse.js` / `FormatClaudeStream.js` translate OpenAI ↔ Anthropic transparently (buffered and SSE).
+- Only the **first** matching conditional flow runs. Order specific flows (for example tiered `/low`, `/medium`, `/high` flows or auto-routing flows) before `LLMTokenQuotaFlow`, and remember that `flow.quota_model` still equals `auto` when flows are selected.
 - Do not guard routing steps on `flow.cached`. It is optimistically "true" until the TargetEndpoint marks a miss,
   so the guard would skip routing and send an empty model to Vertex (404).
-- Set `flow.quota_model=auto` before routing, so LLMTokenQuota resolves the `/auto` llmOperation even after
+- Set `flow.quota_model=auto` before routing, so LLMTokenQuota resolves the `auto` llmOperation even after
   `flow.model` is replaced with the routed model.
-- Router failure: `continueOnError="true"` on the ServiceCallout, then fall back to `routing.model.general`.
-- Expose the decision: `x-gateway-router-category`, `x-gateway-router-confidence`, `x-gateway-model`, `x-auto-routed`.
+- Router failure: `continueOnError="true"` on the ServiceCallout, then fall back to `routing.model.<fallback_category>`.
+- Expose the decision: `x-gateway-auto-routed`, `x-gateway-router-category`, `x-gateway-router-confidence`, `x-gateway-model`.
+
+## 3a. Tiered / custom static routes (one `<Flow>` per route)
+
+When adding multiple explicit endpoints to an AI proxy (for example `/low`, `/medium`, and `/high` mapping to fast, balanced, and frontier models), **always create a separate conditional `<Flow>` for each endpoint**. Never collapse multiple routes into a single `<Flow>` with `or`, `JavaRegex` alternation (`^/(low|medium|high)$`), or path-branching `<Step>` conditions.
+
+```xml
+<!-- DO: one dedicated <Flow> per route, ordered BEFORE generic flows like LLMTokenQuotaFlow -->
+<Flows>
+  <Flow name="RouteLow">
+    <Condition>(proxy.pathsuffix MatchesPath "/low") and (request.verb = "POST")</Condition>
+    <Request>
+      <Step><Name>AM-SetLowTierModel</Name></Step>
+      <Step><Name>LTQ-TokenEnforce</Name></Step> <!-- include when token quota is enabled -->
+    </Request>
+    <Response/>
+  </Flow>
+  <Flow name="RouteMedium">
+    <Condition>(proxy.pathsuffix MatchesPath "/medium") and (request.verb = "POST")</Condition>
+    <Request>
+      <Step><Name>AM-SetMediumTierModel</Name></Step>
+      <Step><Name>LTQ-TokenEnforce</Name></Step>
+    </Request>
+    <Response/>
+  </Flow>
+  <Flow name="RouteHigh">
+    <Condition>(proxy.pathsuffix MatchesPath "/high") and (request.verb = "POST")</Condition>
+    <Request>
+      <Step><Name>AM-SetHighTierModel</Name></Step>
+      <Step><Name>LTQ-TokenEnforce</Name></Step>
+    </Request>
+    <Response/>
+  </Flow>
+  <!-- Generic fallback flow comes AFTER specific route flows -->
+  <Flow name="LLMTokenQuotaFlow">...</Flow>
+</Flows>
+
+<!-- DON'T: combining multiple endpoints into a single <Flow> (flagged by validate_bundle.py) -->
+<!-- <Flow name="TierRouting">
+       <Condition>(proxy.pathsuffix MatchesPath "/low") or (proxy.pathsuffix MatchesPath "/medium") or (proxy.pathsuffix MatchesPath "/high")</Condition>
+       ...
+     </Flow> -->
+```
+
+Rules for tiered / custom AI routes:
+- **One `<Flow>` per route**: gives each endpoint independent policy attachment, clear `bundle_edit.py outline` / Apigee UI visibility, clean Trace debugging, and distinct Apigee Analytics flow metrics.
+- **Order before generic flows**: only the **first** matching conditional `<Flow>` runs, so place `/low`, `/medium`, `/high` flows before `LLMTokenQuotaFlow` (or any catch-all).
+- **Repeat shared per-flow enforcement**: because `LLMTokenQuotaFlow` will not run when a specific route flow matches, attach `LTQ-TokenEnforce` (and set `flow.quota_model`, `flow.model`, `flow.target_model`, `flow.target_provider` — ideally reading the tier's model from API product attributes like `routing.tier.low`) inside each route flow.
+- **API product coverage**: add a 1-entity `llmOperationGroup.operationConfigs[]` entry for each explicit named route (`/low`, `/medium`, `/high`) and `flow.quota_model` — `llmOperationGroup` authorizes those LLM routes directly without needing a separate `operationGroup` or `/**` (reserve `/*` strictly for dynamic path IDs).
 
 ## 4. Failover
 
@@ -197,6 +260,7 @@ Place `<EventFlow>` on each streaming `TargetEndpoint` (when both `ProxyEndpoint
 > 1. **Never use backslash-escaped quotes (`\"`) inside `<Condition>` `JavaRegex` literals** — Apigee X fails deployment with `expressions.parser.RegexRequired`. Parse JSON inside `JS-StreamMetrics` and check `flow.stream_done = "true"`.
 > 2. **Always reset `context.setVariable("flow.stream_done", "false");` on line 1 of your `<EventFlow>` JS** — otherwise trailing SSE frames (`data: [DONE]` on OpenAI, `message_stop` on Claude) inherit `flow.stream_done = "true"` from the preceding usage frame and fire `LTQ-TokenCountSSE` and `DC-ModelAnalytics` **twice**.
 > 3. **Intermediate Gemini SSE chunks can carry `candidatesTokenCount`** — only `candidates[0].finishReason` marks the single final Gemini chunk.
+> 4. **Keep-alives, error events & `PostClientFlow` stream lifecycle (`1-18-0-apigee-9+` / `1-18-0-apigee-11+`)** — `<EventFlow><Response>` optionally accepts `<KeepAlive interval="N">: keepalive</KeepAlive>` and `<ErrorEvent>...</ErrorEvent>` (via `--sse-keepalive` / `--sse-error-event`; neither counts against the 4-policy `<Step>` limit). Log `response.event.stream.state` (`COMPLETE`/`UPSTREAM_ABORT`/`DOWNSTREAM_ABORT`/`TIMEOUT`), `response.event.stream.content.length`, `response.event.processed.count`, and `response.event.stream.keepalive.count` in `PostClientFlow` `MessageLogging`.
 
 ### 5.4 Multi-Provider One-Contract SSE (`FormatClaudeStream.js` & `/models/auto:streamGenerateContent`)
 - `/models/auto:streamGenerateContent` runs the exact same fast classifier `ServiceCallout` (`AutoRoutingFlow` matches
@@ -208,9 +272,8 @@ Place `<EventFlow>` on each streaming `TargetEndpoint` (when both `ProxyEndpoint
   - Accumulates `tool_use` + `input_json_delta` blocks and emits a Gemini `functionCall` chunk on `content_block_stop`.
   - Suppresses non-content Anthropic control events (`ping`, `message_start`, `message_stop`) by setting
     `response.event.current.content = ""` and `response.event.current.data = ""`.
-  - Emits the final `finishReason` + `usageMetadata` chunk on `message_delta` (`input_tokens + output_tokens`), so
-    `LTQ-TokenCountSSE` and `ML-CloudLogging` work identically across Gemini and Claude.
+  - Emits the final `finishReason` + `usageMetadata` chunk on `message_delta` (including `cachedContentTokenCount` from `cache_read_input_tokens`, and total prompt = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`), and computes `flow.tx_cost_usd` / `flow.tx_cost_micros` from `flow.model_rates_json` if loaded, so `LTQ-TokenCountSSE`, cost tracking, and `ML-CloudLogging` work identically across Gemini and Claude.
 - Guard all buffered `PostFlow` payload policies (`EV-ModelResponse`, `LTQ-TokenCount`, `DC-ModelAnalytics`, `SCP-Semantic-Cache-Populate`,
   `SMR-SanitizeModelResponse`) and `SemanticCacheLookup` with `flow.is_streaming != "true"`.
 
-See also: [ide_and_coding_agent_gateways.md](ide_and_coding_agent_gateways.md) for IDE & Copilot gateway routing (Antigravity `/v1internal`, Claude Code `/v1/messages` + `anthropic-beta` filtering, GitHub Copilot & Azure OpenAI `/v1/chat/completions` + `GET /v1/models`).
+See also: [ide_and_coding_agent_gateways.md](ide_and_coding_agent_gateways.md) for IDE & Copilot gateway routing (Antigravity `/v1internal`, Claude Code `/v1/messages` + `anthropic-beta` filtering, GitHub Copilot & Azure OpenAI `/v1/chat/completions` + `GET /v1/models`), [enterprise_ai_gateway_patterns.md](enterprise_ai_gateway_patterns.md) for automatic 429/5xx fallback, direct external providers, OpenAI `tools`/`tool_calls` ↔ Claude mediation, `--budget`, `/v1/embeddings`, `/v1/responses`, `--canary`, and `TraceCapture`, and [provider_docs_and_pricing.md](provider_docs_and_pricing.md) for official Gemini, OpenAI, Anthropic, Azure, Bedrock, Mistral, Cohere, DeepSeek, and xAI model catalogs, OpenAI wire-format mappings, and pricing links.

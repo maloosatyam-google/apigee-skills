@@ -14,6 +14,11 @@ Checks:
       - (API proxies) no authentication policy attached anywhere -> warning
       - literal secrets in policies / JS (Google API keys, bearer tokens, private keys, password values)
       - KVM <InitialEntries> with literal values -> warning (seed KVMs out of band)
+  * best practices:
+      - bundle size <= 15 MB, default RouteRule unique and last, unused resources, httpClient in JS,
+        PythonScript, ResponseCache SkipCachePopulation & CacheResource, ServiceCallout URL protocol
+      - one conditional <Flow> per distinct route/endpoint (warns when a single <Flow> collapses multiple
+        distinct proxy.pathsuffix routes via `or`, JavaRegex alternation, or path-branching Step conditions)
   * AI/MCP-policy & API product sanity:
       - conditions containing escaped quotes `\"` inside string/JavaRegex literals -> error (Apigee X
         rejects them at deploy time with `expressions.parser.RegexRequired`)
@@ -32,7 +37,8 @@ Checks:
         sources (not response.content) for LLMTokenQuota / SanitizeModelResponse in <EventFlow>, per-chunk
         reset of flow.stream_done="false" in EventFlow JS, and streaming guards on PostFlow DataCapture
       - API product JSON (api_product*.json / products/*.json / --product): single-entity llmOperations per
-        operationConfig, and matching apiSource sets when operationGroup and llmOperationGroup coexist
+        operationConfig, matching apiSource sets when operationGroup and llmOperationGroup coexist, and warning
+        on over-broad recursive wildcard `/**` resources (use explicit named paths; `/*` only for dynamic IDs)
 Exit code 0 = no errors (warnings allowed unless --strict).
 """
 import json
@@ -160,7 +166,29 @@ def main():
 
     # ---- manifest lists (optional in Apigee, but if present they must agree)
     res_dir = os.path.join(root_dir, "resources")
+    proxy_op_mode = None
+    proxy_default_fmt = None
     if manifest is not None:
+        pom_el = manifest.find("ProxyOperationMode")
+        if pom_el is not None:
+            proxy_op_mode = (pom_el.text or "").strip()
+            proxy_default_fmt = (pom_el.get("defaultFormat") or "").strip()
+            valid_modes = {"LLM", "MCP"}
+            valid_fmts = {
+                "OPENAI_CHAT_COMPLETIONS",
+                "GEMINI_GENERATE_CONTENT",
+                "GEMINI_CHAT_COMPLETIONS",
+                "ANTHROPIC_MESSAGES",
+            }
+            if proxy_op_mode not in valid_modes:
+                err(f"manifest <ProxyOperationMode> has unsupported value '{proxy_op_mode}' "
+                    f"(Apigee rejects import with HTTP 400; allowed: {', '.join(sorted(valid_modes))})")
+            if proxy_default_fmt:
+                if proxy_op_mode != "LLM":
+                    err(f"manifest <ProxyOperationMode> defaultFormat='{proxy_default_fmt}' is only supported for LLM mode")
+                elif proxy_default_fmt not in valid_fmts:
+                    err(f"manifest <ProxyOperationMode> has unsupported defaultFormat '{proxy_default_fmt}' "
+                        f"(allowed: {', '.join(sorted(valid_fmts))})")
         listed = [p.text.strip() for p in manifest.findall("./Policies/Policy") if p.text]
         if listed:
             for p in set(listed) - set(policies):
@@ -237,10 +265,97 @@ def main():
 
     security_checks(root_dir, kind, policies, attached)
     best_practice_checks(root_dir, policies, endpoints)
-    ai_checks(policies, all_conditions)
+    ai_checks(policies, all_conditions, proxy_op_mode=proxy_op_mode,
+              proxy_default_fmt=proxy_default_fmt, endpoints=endpoints)
     sse_checks(root_dir, policies, endpoints)
     product_checks(args[0], root_dir, extra_products)
     return report(strict, as_json)
+
+
+VERSION_PREFIX_RE = re.compile(r"^/?v\d+(?:(?:alpha|beta)\d*)?$", re.I)
+STREAM_ACTION_PAIR = {"generatecontent", "streamgeneratecontent", "rawpredict", "streamrawpredict"}
+PATH_MATCH_RE = re.compile(
+    r"(\bnot\s+|!\s*)?\bproxy\.pathsuffix\s+"
+    r"(==|=(?!=)|MatchesPath|~/|Matches|~(?!~)|StartsWith|=\||JavaRegex|~~|EqualsCaseInsensitive|Equals)\s+"
+    r'"([^"]+)"',
+    re.I,
+)
+
+
+def _strip_negated_clauses(cond):
+    """Remove negated parenthesized groups like !(...) or not (...) so exclusion guards aren't treated as route matches."""
+    out = []
+    i, n = 0, len(cond)
+    while i < n:
+        m = re.match(r"(?:!|\bnot\b)\s*\(", cond[i:], re.I)
+        if m:
+            j = i + m.end()
+            depth = 1
+            while j < n and depth > 0:
+                if cond[j] == "(":
+                    depth += 1
+                elif cond[j] == ")":
+                    depth -= 1
+                j += 1
+            i = j
+        else:
+            out.append(cond[i])
+            i += 1
+    return "".join(out)
+
+
+def _norm_route_path(p):
+    """Strip an optional leading API version prefix (/v1, /v1beta, /v2) so /v1/models and /models count as one route."""
+    s = re.sub(r"^/v\d+(?:(?:alpha|beta)\d*)?(?=/|$)", "", p.strip(), flags=re.I)
+    return s or "/"
+
+
+def _split_top_level_pipes(pattern):
+    parts, cur, depth, esc = [], [], 0, False
+    for ch in pattern:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            cur.append(ch)
+            esc = True
+        elif ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "|" and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def _regex_multi_routes(pattern):
+    """Return non-version-prefix alternation branches inside a path regex, e.g. ^/(low|medium|high)$."""
+    top = [p.strip() for p in _split_top_level_pipes(pattern) if p.strip()]
+    if len(top) >= 2 and not all(VERSION_PREFIX_RE.match(p.strip("^$")) for p in top):
+        return top
+    for grp in re.findall(r"\((?:\?:)?([^()]+)\)", pattern):
+        if "|" not in grp:
+            continue
+        parts = [p.strip() for p in grp.split("|") if p.strip()]
+        if len(parts) < 2:
+            continue
+        if all(VERSION_PREFIX_RE.match(p) for p in parts):
+            continue
+        if all(p.lstrip(":").lower() in STREAM_ACTION_PAIR for p in parts):
+            continue
+        return parts
+    return None
+
+
+def _positive_pathsuffix_matches(cond):
+    stripped = _strip_negated_clauses(cond or "")
+    return [(op.lower(), val) for neg, op, val in PATH_MATCH_RE.findall(stripped) if not neg]
 
 
 def best_practice_checks(root_dir, policies, endpoints):
@@ -257,6 +372,7 @@ def best_practice_checks(root_dir, policies, endpoints):
         err(f"bundle is {size_mb:.1f} MB zipped - Apigee rejects bundles over 15 MB")
 
     # RouteRules: with several, exactly one unconditioned default and it must be last
+    # Conditional Flows: one <Flow> per distinct route/endpoint (do not combine multiple routes into one <Flow>)
     for label, ep in endpoints:
         rrs = ep.findall("RouteRule")
         if len(rrs) > 1:
@@ -266,6 +382,35 @@ def best_practice_checks(root_dir, policies, endpoints):
             elif defaults[0] != len(rrs) - 1:
                 err(f"{label}: default RouteRule '{rrs[defaults[0]].get('name')}' must be last "
                     f"(RouteRules are evaluated top-down; later rules are unreachable)")
+        for flow in ep.findall("./Flows/Flow"):
+            fname = flow.get("name") or "(unnamed)"
+            fcond = text(flow, "Condition") or ""
+            matches = _positive_pathsuffix_matches(fcond)
+            distinct = {_norm_route_path(val) for _, val in matches}
+            flagged = False
+            if len(distinct) > 1:
+                warn(f"{label}: Flow '{fname}' combines multiple distinct paths ({', '.join(sorted(distinct))}) "
+                     f"in one <Flow> - create a separate conditional <Flow> for each route/endpoint")
+                flagged = True
+            else:
+                for op, val in matches:
+                    if op in ("javaregex", "~~"):
+                        branches = _regex_multi_routes(val)
+                        if branches:
+                            warn(f"{label}: Flow '{fname}' matches multiple routes via regex alternation "
+                                 f"({', '.join(branches)}) in one <Flow> - create a separate conditional <Flow> "
+                                 f"for each route/endpoint")
+                            flagged = True
+                            break
+            if not flagged:
+                step_paths = set()
+                for st in flow.iter("Step"):
+                    scond = text(st, "Condition") or ""
+                    for _, val in _positive_pathsuffix_matches(scond):
+                        step_paths.add(_norm_route_path(val))
+                if len(step_paths) > 1:
+                    warn(f"{label}: Flow '{fname}' branches across multiple paths ({', '.join(sorted(step_paths))}) "
+                         f"in Step conditions - create a separate conditional <Flow> for each route/endpoint")
 
     # Resource files nobody references (slow import/deploy)
     res_dir = os.path.join(root_dir, "resources")
@@ -356,7 +501,7 @@ def security_checks(root_dir, kind, policies, attached):
                     err(f"{rel}: SSLInfo ClientAuthEnabled=true (mTLS) needs <KeyStore> and <KeyAlias>")
 
 
-def ai_checks(policies, conditions):
+def ai_checks(policies, conditions, proxy_op_mode=None, proxy_default_fmt=None, endpoints=None):
     by_type = {}
     for n, el in policies.items():
         by_type.setdefault(el.tag, []).append((n, el))
@@ -446,6 +591,42 @@ def ai_checks(policies, conditions):
             if "{" in d:
                 err(f"DataCapture '{n}': default=\"{d}\" is recorded literally (not a message template)")
 
+    valid_finish_reasons = {"stop", "max_tokens", "safety", "tool_call", "other"}
+    for n, el in by_type.get("AssignMessage", []):
+        lr = el.find("LLMResponse")
+        if lr is not None:
+            if not text(lr, "Message"):
+                err(f"AssignMessage '{n}' <LLMResponse> is missing required <Message> element")
+            fr = text(lr, "FinishReason")
+            if fr and fr not in valid_finish_reasons and not fr.startswith("{"):
+                err(f"AssignMessage '{n}' <LLMResponse><FinishReason> '{fr}' is invalid "
+                    f"(allowed: {', '.join(sorted(valid_finish_reasons))})")
+            sc = text(lr, "StatusCode")
+            if sc and not sc.startswith("{"):
+                try:
+                    sc_int = int(sc)
+                    if not (100 <= sc_int <= 599):
+                        raise ValueError
+                except ValueError:
+                    err(f"AssignMessage '{n}' <LLMResponse><StatusCode> '{sc}' must be an HTTP status code (100-599)")
+            if proxy_op_mode != "LLM":
+                warn(f"AssignMessage '{n}' uses <LLMResponse>, which only takes effect when <APIProxy> declares "
+                     f"<ProxyOperationMode>LLM</ProxyOperationMode>")
+    for n, el in by_type.get("RaiseFault", []):
+        if el.find(".//LLMResponse") is not None:
+            err(f"RaiseFault '{n}' contains inline <LLMResponse> - author a named AssignMessage with <LLMResponse> "
+                f"and reference it from a <FaultRule> instead")
+
+    if proxy_op_mode == "LLM" and not proxy_default_fmt and endpoints:
+        known_hosts = ("api.openai.com", "aiplatform.googleapis.com", "generativelanguage.googleapis.com")
+        for label, ep in endpoints:
+            if ep.tag != "TargetEndpoint":
+                continue
+            url = text(ep, "./HTTPTargetConnection/URL") or ""
+            if url and not any(h in url for h in known_hosts):
+                warn(f"{label}: <ProxyOperationMode>LLM</ProxyOperationMode> without defaultFormat targets '{url}' - "
+                     f"Apigee rejects deployment when a static target URL does not match a known provider; set defaultFormat")
+
     pp_names = {n for n, _ in by_type.get("ParsePayload", [])}
     seen_escaped = set()
     for label, step, c in conditions:
@@ -473,6 +654,9 @@ def sse_checks(root_dir, policies, endpoints):
                 if n:
                     outside_ef.add(n)
         if not efs:
+            for bad_tag in ("KeepAlive", "ErrorEvent"):
+                if ep.find(f".//{bad_tag}") is not None:
+                    err(f"{label}: <{bad_tag}> is only valid inside <EventFlow><Response>")
             continue
         has_any_ef = True
         if ep.tag == "TargetEndpoint":
@@ -491,7 +675,19 @@ def sse_checks(root_dir, policies, endpoints):
             req_el = ef.find("Request")
             if req_el is not None and req_el.findall("Step"):
                 err(f"{label}: <EventFlow> only executes policies in <Response>, found Step(s) in <Request>")
+            if req_el is not None:
+                for bad_tag in ("KeepAlive", "ErrorEvent"):
+                    if req_el.find(f".//{bad_tag}") is not None:
+                        err(f"{label}: <{bad_tag}> is only valid inside <EventFlow><Response>, not <Request>")
             resp_el = ef.find("Response")
+            if resp_el is not None:
+                for ka in resp_el.findall("KeepAlive"):
+                    iv = (ka.get("interval") or "").strip()
+                    try:
+                        if int(iv) <= 0:
+                            raise ValueError
+                    except ValueError:
+                        err(f"{label}: <EventFlow><Response><KeepAlive> requires a positive integer interval attribute (got {iv!r})")
             ef_steps = resp_el.findall("Step") if resp_el is not None else []
             if len(ef_steps) > 4:
                 err(f"{label}: <EventFlow> allows at most 4 policies in <Response>, found {len(ef_steps)}")
@@ -569,7 +765,7 @@ def sse_checks(root_dir, policies, endpoints):
 
 
 def validate_product_dict(prod, label):
-    """Validate Apigee X API product rules (llmOperations cardinality & operationGroup alignment)."""
+    """Validate Apigee X API product rules (llmOperations cardinality, operationGroup alignment & least-privilege paths)."""
     llm_cfgs = (prod.get("llmOperationGroup") or {}).get("operationConfigs") or []
     for idx, cfg in enumerate(llm_cfgs):
         ops = cfg.get("llmOperations") or []
@@ -577,7 +773,24 @@ def validate_product_dict(prod, label):
             err(f"{label}: llmOperationGroup.operationConfigs[{idx}] has {len(ops)} llmOperations - "
                 f"Apigee X requires exactly 1 entity per operationConfig "
                 f"(HTTP 400 'Operations must contain exactly one entity')")
+        for op in ops:
+            res = (op or {}).get("resource") or ""
+            if "**" in res:
+                warn(f"{label}: llmOperationGroup.operationConfigs[{idx}] resource '{res}' uses recursive wildcard '**' "
+                     f"(over-broad anti-pattern) - list explicit named paths instead, and use single-segment '/*' "
+                     f"only for dynamic path IDs (e.g. '/orders/*')")
     og_cfgs = (prod.get("operationGroup") or {}).get("operationConfigs") or []
+    for idx, cfg in enumerate(og_cfgs):
+        for op in (cfg.get("operations") or []):
+            res = (op or {}).get("resource") or ""
+            if "**" in res:
+                warn(f"{label}: operationGroup.operationConfigs[{idx}] resource '{res}' uses recursive wildcard '**' "
+                     f"(over-broad anti-pattern) - list explicit named paths instead, and use single-segment '/*' "
+                     f"only for dynamic path IDs (e.g. '/orders/*')")
+    for res in (prod.get("apiResources") or []):
+        if isinstance(res, str) and "**" in res:
+            warn(f"{label}: apiResources entry '{res}' uses recursive wildcard '**' (over-broad anti-pattern) - "
+                 f"list explicit named paths instead, and use single-segment '/*' only for dynamic path IDs")
     if og_cfgs and llm_cfgs:
         og_sources = {c.get("apiSource") for c in og_cfgs if c.get("apiSource")}
         llm_sources = {c.get("apiSource") for c in llm_cfgs if c.get("apiSource")}

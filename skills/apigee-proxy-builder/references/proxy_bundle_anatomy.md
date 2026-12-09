@@ -54,6 +54,20 @@ Every proxy bundle must contain `APIProxy.xml` at the root and at least one Prox
 
 The `name` attribute must match the bundle directory name. The `<BasePaths>` element declares the URL prefix this proxy handles.
 
+### `<ProxyOperationMode>` (Optional, Apigee X `1-18-0-apigee-8+` / `1-18-0-apigee-11+`)
+
+Declare the architectural proxy style directly under `<APIProxy>` (validated at create/import time with HTTP 400 on invalid values; stored per revision; omit for standard REST proxies):
+
+```xml
+<!-- Native LLM proxy (1-18-0-apigee-11+ GA): provider-native fault/error formatting, AssignMessage <LLMResponse>, auto token analytics -->
+<ProxyOperationMode defaultFormat="OPENAI_CHAT_COMPLETIONS">LLM</ProxyOperationMode>
+
+<!-- Native MCP proxy (1-18-0-apigee-8+): recognized as MCP regardless of basepath, JSON-RPC 2.0 response envelopes -->
+<ProxyOperationMode>MCP</ProxyOperationMode>
+```
+
+Supported `defaultFormat` values for `LLM` mode: `OPENAI_CHAT_COMPLETIONS`, `GEMINI_GENERATE_CONTENT`, `GEMINI_CHAT_COMPLETIONS`, `ANTHROPIC_MESSAGES`. Set `defaultFormat` whenever targeting custom/dynamic URLs or formatting request-path faults.
+
 ## File Naming Conventions
 
 Policy files follow the pattern `[Abbreviation]-[Purpose].xml`, consistent with the GoogleCloudPlatform/apigee-samples repository. The abbreviation prefix identifies the policy type at a glance.

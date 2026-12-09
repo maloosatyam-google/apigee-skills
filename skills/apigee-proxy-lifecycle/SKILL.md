@@ -61,7 +61,7 @@ Use `--sharedflow` before the command for shared flows (`$C --sharedflow export 
 | `attach DIR POLICY --flow PreFlow\|PostFlow\|PostClientFlow\|<Flow>\|DefaultFaultRule --phase Request\|Response [--condition C] [--before S\|--after S\|--first] [--endpoint targets/x.xml]` | Insert a Step at an exact position |
 | `detach DIR POLICY [--endpoint] [--flow] [--phase]` | Remove Steps |
 | `remove-policy DIR POLICY` | Detach everywhere, delete, unregister |
-| `add-flow DIR NAME --condition C [--first\|--before F]` | New conditional flow (first match wins: order matters) |
+| `add-flow DIR NAME --condition C [--first\|--before F]` | New conditional flow — call once **per distinct route/endpoint** (e.g. separate flows for `/low`, `/medium`, `/high`; first match wins so order specific flows before generic ones) |
 | `set-basepath DIR /path` / `set-target-url DIR URL` | Common one-line changes |
 | `sync-manifest DIR` | Rebuild manifest lists from the files on disk |
 

@@ -25,7 +25,7 @@ Legend: **V** = `validate_bundle.py` check · **S** = scaffolds generate it · *
 |---|---|
 | **Never call the Apigee management API from inside a proxy** (stale caches, performance) | R |
 | Prefer built-in policies over JavaScript/Java/Python | R (see section 6) |
-| Several flows with one condition each, rather than many conditional steps in PreFlow/PostFlow | R. Exception: authentication and other must-run-for-everything policies belong in the PreFlow |
+| One conditional `<Flow>` per distinct route/endpoint (one condition each), rather than collapsing multiple paths into one `<Flow>` (`or`, `JavaRegex` alternation, or path-branching `<Step>` conditions) or many conditional steps in PreFlow/PostFlow | **V** (warning on combined multi-route `<Flow>`s), R. Exception: authentication and other must-run-for-everything policies belong in the PreFlow; pure API version-prefix aliases like `/v1/models` vs `/models` are allowed |
 | A failsafe proxy on base path `/` so unknown paths get a useful response instead of `messaging.adaptors.http.flow.ApplicationNotFound` | R (recipe below) |
 | ≤ 3,000 base paths per environment/environment group | R |
 | TargetServers instead of hard-coded target URLs, for environment promotion | S (`--target-server`), R |
@@ -101,4 +101,5 @@ Custom-logic decision guide:
 | One common MessageLogging format across bundles (shared flow) | S (`scaffold_shared_flow.py --features cloud-logging`), R |
 | Apigee Analytics for non-critical monitoring; Debug (trace) for runtime issues | `apigee_ctl.py debug` |
 | IP restriction on test environments (Cloud Armor preferred, AccessControl otherwise) | R ([security_architecture.md](security_architecture.md)) |
+| API Products use explicit named resource paths (never catch-all `/**`), reserving single-segment `/*` strictly for dynamic path IDs (e.g., `/orders/*`, `/openai/deployments/*/chat/completions`) | **V** (warning on `**` in API product resources), S |
 | Content protection (JSON/XML threat protection) on every production proxy; also RegularExpressionProtection, SOAPMessageValidation where relevant | S (JSONThreatProtection), R |

@@ -355,7 +355,18 @@ def validate_product(p):
         if len(ops) != 1:
             sys.exit(f"invalid API product '{p.get('name', '?')}': llmOperationGroup.operationConfigs[{idx}] "
                      f"has {len(ops)} llmOperations; Apigee X requires exactly 1 entity per operationConfig")
+        for op in ops:
+            res = (op or {}).get("resource") or ""
+            if "**" in res:
+                print(f"WARN: API product '{p.get('name', '?')}' llmOperationGroup resource '{res}' uses '**' "
+                      f"(anti-pattern; prefer explicit named paths and '/*' only for dynamic IDs)", file=sys.stderr)
     og_cfgs = (p.get("operationGroup") or {}).get("operationConfigs") or []
+    for cfg in og_cfgs:
+        for op in (cfg.get("operations") or []):
+            res = (op or {}).get("resource") or ""
+            if "**" in res:
+                print(f"WARN: API product '{p.get('name', '?')}' operationGroup resource '{res}' uses '**' "
+                      f"(anti-pattern; prefer explicit named paths and '/*' only for dynamic IDs)", file=sys.stderr)
     if og_cfgs and llm_cfgs:
         og_src = {c.get("apiSource") for c in og_cfgs if c.get("apiSource")}
         llm_src = {c.get("apiSource") for c in llm_cfgs if c.get("apiSource")}

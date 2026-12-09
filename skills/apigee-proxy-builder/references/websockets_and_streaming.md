@@ -208,16 +208,35 @@ SSE uses standard HTTP 200 with continuous response streaming (`Content-Type: te
    - Can be placed inside `TargetEndpoint` or `ProxyEndpoint`, **but only one `EventFlow` executes**:
      - If multiple `<EventFlow>` stanzas exist in one endpoint, only the **last** one runs.
      - If both `ProxyEndpoint` and `TargetEndpoint` define `<EventFlow>`, **only the `TargetEndpoint`'s `EventFlow` executes** (`ProxyEndpoint`'s is ignored). Prefer placing `<EventFlow>` per streaming `TargetEndpoint` in multi-provider AI gateways.
-2. **Policy Limits & Strict Allowlist**:
-   - Policies execute **only in `<Response>`** of `<EventFlow>` (up to **4 policies maximum**).
+2. **Policy Limits, Keep-Alives, Error Events & Strict Allowlist**:
+   - Policies execute **only in `<Response>`** of `<EventFlow>` (up to **4 `<Step>` policies maximum**).
    - **Only 7 policy types are allowed in `<EventFlow>`** (enforced by `validate_bundle.py`):
      `DataCapture`, `Javascript`, `LLMTokenQuota`, `MessageLogging`, `PublishMessage`, `RaiseFault`, `SanitizeModelResponse`.
    - Place `SanitizeModelResponse` (`<ContinuousScan>true</ContinuousScan>`) **first** before `LLMTokenQuota` and `DataCapture` so downstream policies only process checked events.
    - If `DataCapture` runs on multiple events, only the **latest** value captured before stream close is recorded in Analytics.
-3. **`<EventFlow>` Flow Variables** (scoped strictly to the current event inside `<EventFlow>`):
+   - **SSE `<KeepAlive>` and `<ErrorEvent>` (`1-18-0-apigee-11+`, Dec 2026):** `<EventFlow><Response>` optionally accepts:
+     - `<KeepAlive interval="N">text</KeepAlive>` — sends SSE keep-alive comments/frames every `N` seconds during upstream silence (validated at deployment; misplaced or non-positive `interval` is rejected; does not count against the 4-`<Step>` policy limit).
+     - `<ErrorEvent>text</ErrorEvent>` — text emitted as the final SSE event when upstream fails/times out mid-stream or an `EventFlow` policy faults.
+     ```xml
+     <EventFlow name="EventFlow" content-type="text/event-stream">
+       <Response>
+         <Step><Name>JS-StreamMetrics</Name></Step>
+         <KeepAlive interval="15">: keepalive</KeepAlive>
+         <ErrorEvent>event: error
+     data: {"error":{"message":"Upstream stream interrupted"}}</ErrorEvent>
+       </Response>
+     </EventFlow>
+     ```
+3. **`<EventFlow>` Per-Event Flow Variables** (scoped strictly to the current event inside `<EventFlow>`):
    - `response.event.current.content`: Full raw SSE event string (including `event:` / `data:` fields). Setting `response.event.current.content` to `""` **suppresses** sending that event to the client.
    - `response.event.current.data`: The `data:` payload string of the current event. Modify it in `JavaScript` to transform the payload sent to the client, and read it in `SanitizeModelResponse` (`jsonPath(..., response.event.current.data, true)`) and `LLMTokenQuota` (`jsonPath(..., response.event.current.data, false)` — `want-array` must be `false`).
    - `response.event.current.count`: 1-based counter of events received in the stream (`1` on first event).
+4. **SSE Stream Lifecycle Flow Variables (`1-18-0-apigee-9+` & `1-18-0-apigee-11+`, readable in `PostClientFlow` `MessageLogging`):**
+   - `response.event.stream.state`: Distinguishes stream termination outcomes: `COMPLETE`, `UPSTREAM_ABORT`, `DOWNSTREAM_ABORT`, or `TIMEOUT`.
+   - `response.event.stream.content.length`: Total bytes sent across the SSE stream.
+   - `response.event.processed.count`: Total per-stream event count.
+   - `response.event.stream.keepalive.count`: Number of `<KeepAlive>` frames sent during upstream silence (`1-18-0-apigee-11+`).
+   - *Debug & Analytics notes (`1-18-0-apigee-11+`):* Debug traces show the step ending each event pass as `EventFlowPause` (instead of a generated lambda class name); streamed analytics latencies (`request_processing_latency`, `response_processing_latency`, `total_response_time`) report `0` instead of negative values; Semantic Governance no longer sets `x-goog-sgp-verdict` on SSE responses.
 
 **Billing note:** Proxies deployed with an `EventFlow` configuration are billed as **Extensible** proxies.
 

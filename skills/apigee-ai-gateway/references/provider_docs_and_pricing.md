@@ -1,0 +1,71 @@
+# Official LLM Provider Documentation, OpenAI Mapping & Pricing Reference
+
+Consult these official provider documentation links whenever you:
+1. **Add or onboard a new model** (verify exact model IDs, regional vs. `global` availability, context window, and `llmOperationGroup` naming).
+2. **Map a provider to/from the OpenAI Chat Completions structure** (`/v1/chat/completions`, request/response envelopes, streaming SSE deltas, and `usage` fields).
+3. **Update KVM cost rate cards** (`input`, `cachedInput`, `output` USD per 1M tokens, plus thinking/reasoning tokens and cache-write multipliers).
+
+> [!IMPORTANT]
+> Never guess model IDs, OpenAI-compatibility quirks, or per-million-token prices from memory. Always verify against the official provider links below before updating a proxy or environment KVM `rate_card.json`.
+
+---
+
+## 1. Official Provider Documentation Links
+
+| Provider | Models & IDs | Native API / Inference | OpenAI-Compatible API | Prompt / Context Caching | Official Pricing (Rate Card) |
+|---|---|---|---|---|---|
+| **Google Vertex AI (Gemini & Model Garden)** | [Google Models](https://cloud.google.com/vertex-ai/generative-ai/docs/models) · [Partner Models](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-partner-models) | [Inference API](https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/inference) | [OpenAI Library on Vertex](https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/call-vertex-using-openai-library) | [Context Caching](https://cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-overview) | [Vertex AI / Model Garden Pricing](https://cloud.google.com/vertex-ai/generative-ai/pricing) |
+| **Google Gemini Developer API (AI Studio)** | [Gemini Models](https://ai.google.dev/gemini-api/docs/models) | [Gemini Models & API](https://ai.google.dev/gemini-api/docs/models) | [OpenAI Compatibility](https://ai.google.dev/gemini-api/docs/openai) | [Context Caching](https://ai.google.dev/gemini-api/docs/caching) | [Gemini API Pricing](https://ai.google.dev/gemini-api/docs/pricing) |
+| **OpenAI** | [OpenAI Models](https://developers.openai.com/api/docs/models) | [Chat Completions](https://developers.openai.com/api/reference/resources/chat) · [Responses API](https://developers.openai.com/api/reference/resources/responses) | *(Native OpenAI contract)* | [Prompt Caching](https://developers.openai.com/api/docs/guides/prompt-caching) | [OpenAI API Pricing](https://developers.openai.com/api/docs/pricing) |
+| **Anthropic Claude** | [Claude Models Overview](https://platform.claude.com/docs/en/models/overview) | [Messages API](https://platform.claude.com/docs/en/api/messages) · [Claude on Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude) · [Google-Managed Claude](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed) | [Anthropic OpenAI SDK Compatibility](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk) | [Prompt Caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) | [Anthropic Pricing](https://platform.claude.com/docs/en/about-claude/pricing) *(use Vertex pricing when billed via GCP)* |
+| **Azure OpenAI / Microsoft Foundry** | [Azure OpenAI Models](https://learn.microsoft.com/en-us/azure/ai-services/openai/concepts/models) | [REST API Reference](https://learn.microsoft.com/en-us/azure/ai-services/openai/reference) | `/openai/deployments/{deployment}/chat/completions` | [Prompt Caching](https://learn.microsoft.com/en-us/azure/ai-services/openai/how-to/prompt-caching) | [Azure OpenAI Pricing](https://azure.microsoft.com/pricing/details/cognitive-services/openai-service/) |
+| **AWS Bedrock** | [Supported Foundation Models](https://docs.aws.amazon.com/bedrock/latest/userguide/models-supported.html) | [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html) | [OpenAI-Compatible Responses API](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html) | [Prompt Caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html) | [Amazon Bedrock Pricing](https://aws.amazon.com/bedrock/pricing/) |
+| **Mistral AI** | [Mistral Models](https://docs.mistral.ai/models) | [Mistral API Reference](https://docs.mistral.ai/api/) | Native OpenAI-compatible `/v1/chat/completions` | — *(verify per model)* | [Mistral Pricing](https://mistral.ai/pricing/) |
+| **Cohere** | [Cohere Models](https://docs.cohere.com/docs/models) | [Cohere API Docs](https://docs.cohere.com/docs/models) | [OpenAI Compatibility API](https://docs.cohere.com/docs/compatibility-api) | — *(verify per model)* | [Cohere Pricing](https://cohere.com/pricing) |
+| **DeepSeek** | [DeepSeek API Docs](https://api-docs.deepseek.com/) | [DeepSeek API Docs](https://api-docs.deepseek.com/) | Native OpenAI-compatible `/chat/completions` | Context caching *(automatic)* | [DeepSeek Pricing (Cache Hit vs Miss)](https://api-docs.deepseek.com/quick_start/pricing/) |
+| **xAI (Grok)** | [xAI Models](https://docs.grok.com/developers/models) | [REST API Reference](https://docs.grok.com/developers/rest-api-reference/inference/responses) | OpenAI-compatible `/v1/chat/completions` | Automatic prompt caching | [xAI Models & Pricing](https://docs.grok.com/developers/models) |
+
+### Apigee X AI Gateway Documentation (`cloud.google.com/apigee`)
+- [`LLMTokenQuota` policy](https://cloud.google.com/apigee/docs/api-platform/reference/policies/llm-token-quota-policy)
+- [`PromptTokenLimit` policy](https://cloud.google.com/apigee/docs/api-platform/reference/policies/prompt-token-limit-policy)
+- [`SanitizeUserPrompt` (Model Armor) policy](https://cloud.google.com/apigee/docs/api-platform/reference/policies/sanitize-user-prompt-policy)
+- [`SemanticCacheLookup`](https://cloud.google.com/apigee/docs/api-platform/reference/policies/semantic-cache-lookup-policy) & [`SemanticCachePopulate`](https://cloud.google.com/apigee/docs/api-platform/reference/policies/semantic-cache-populate-policy)
+- [Server-Sent Events (`<EventFlow>`)](https://cloud.google.com/apigee/docs/api-platform/develop/server-sent-events)
+- [API Proxy Configuration Reference](https://cloud.google.com/apigee/docs/api-platform/reference/api-proxy-configuration-reference)
+
+---
+
+## 2. Mapping Providers to the OpenAI Chat Completions Structure
+
+When exposing multiple backends behind one OpenAI-compatible Apigee endpoint (`POST /v1/chat/completions` + `GET /v1/models`), use this mapping matrix to normalize requests, SSE chunks, and token telemetry:
+
+| Concern | OpenAI Canonical Contract | Vertex AI OpenAI Endpoint (Gemini) | Anthropic Claude on Vertex (`:rawPredict` / `:streamRawPredict`) | Azure OpenAI | Mistral / DeepSeek / xAI / Cohere Compat |
+|---|---|---|---|---|---|
+| **Upstream URL** | `https://api.openai.com/v1/chat/completions` | `https://{host}/v1beta1/projects/{p}/locations/{loc}/endpoints/openapi/chat/completions` | `https://aiplatform.googleapis.com/v1/projects/{p}/locations/global/publishers/anthropic/models/{model}:{rawPredict\|streamRawPredict}` | `https://{res}.openai.azure.com/openai/deployments/{dep}/chat/completions?api-version=...` | Provider `/v1/chat/completions` (or `/compatibility/v1/chat/completions` for Cohere) |
+| **Model field** | `"model": "<id>"` | Requires `"google/<model>"` prefix (strip before setting `flow.model` / `flow.quota_model`) | **Remove** `"model"` from JSON body; pass `{model}` in URL (`-YYYYMMDD` → `@YYYYMMDD`), add `"anthropic_version": "vertex-2023-10-16"` | `{deployment}` in URL path (copy into `flow.model` when omitted from body) | Native model ID from provider's Models doc |
+| **System / developer prompt** | `messages[]` with `role: "system"` or `"developer"` | Accepted natively in `messages[]` | Extract into top-level `"system"` string; keep alternating `user`/`assistant` in `messages[]` | Accepted natively | Accepted natively (map `"developer"` → `"system"` if rejected) |
+| **Max output tokens** | `max_completion_tokens` (or legacy `max_tokens`) | Accepted natively | Map `max_completion_tokens` / `max_tokens` → required `"max_tokens"` | Accepted natively | Map `max_completion_tokens` → `max_tokens` if needed |
+| **SSE usage opt-in** | `"stream": true`, `"stream_options": {"include_usage": true}` | **Must inject** `"stream_options": {"include_usage": true}` or final `usage` chunk is omitted | Set `"stream": true`; emits `message_start` (input/cache) + `message_delta` (output) | Inject `"stream_options": {"include_usage": true}` | Inject `"stream_options": {"include_usage": true}` |
+| **Buffered response text** | `choices[0].message.content` | Native OpenAI shape | Map `content[].text` → `choices[0].message.content`, `tool_use` → `tool_calls`, `stop_reason` → `finish_reason` | Native OpenAI shape | Native OpenAI shape |
+| **SSE delta chunk** | `choices[0].delta.content` + final `usage` + `data: [DONE]` | Native OpenAI SSE | Map `content_block_delta.text` → `chat.completion.chunk`; emit final `usage` chunk on `message_delta`, then `data: [DONE]` | Native OpenAI SSE | Native OpenAI SSE |
+
+---
+
+## 3. Token Usage Mapping for Cost Calculation (Input, Output & Cached)
+
+Every provider reports input, cached-input, output, and thinking/reasoning tokens slightly differently. Normalize them into Apigee `flow.*` variables before running `CalculateCost.js` (or inline SSE costing):
+
+| Provider | Uncached + Cached Total Prompt (`flow.promptTokenCount`) | Context-Cached Input (`flow.cachedTokenCount`) | Output + Thinking (`flow.candidatesTokenCount` + `flow.thoughtsTokenCount`) | Important Quirk |
+|---|---|---|---|---|
+| **Gemini** (`usageMetadata`) | `promptTokenCount` *(already includes cached)* | `cachedContentTokenCount` | `candidatesTokenCount` + `thoughtsTokenCount` | Thinking tokens (`thoughtsTokenCount`) are billed at the **output** rate. |
+| **Anthropic Claude** (`usage`) | `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` | `cache_read_input_tokens` | `output_tokens` | `input_tokens` is **uncached only** — you must add `cache_read_input_tokens` and `cache_creation_input_tokens` to get total prompt tokens. Check Anthropic/Vertex pricing for cache-write multipliers (`1.25x` 5m / `2x` 1h TTL) if billing cache creation separately. |
+| **OpenAI / Azure OpenAI** (`usage`) | `prompt_tokens` *(already includes cached)* | `prompt_tokens_details.cached_tokens` | `completion_tokens` *(already includes `completion_tokens_details.reasoning_tokens`)* | Requires `stream_options.include_usage: true` on SSE calls. |
+| **DeepSeek** (`usage`) | `prompt_tokens` *(equals hit + miss)* | `prompt_cache_hit_tokens` | `completion_tokens` | Also reports `prompt_cache_miss_tokens`. |
+| **AWS Bedrock** (Converse `usage`) | `inputTokens + cacheReadInputTokens + cacheWriteInputTokens` | `cacheReadInputTokens` | `outputTokens` | Same additive rule as Anthropic (`inputTokens` excludes cached tokens). |
+| **xAI / Mistral / Cohere** | `prompt_tokens` | `prompt_tokens_details.cached_tokens` *(if present, else `0`)* | `completion_tokens` | Verify whether cached input discounts apply on the provider's pricing page. |
+
+### Workflow: Onboarding a New Model into Apigee AI Gateway
+1. **Check the provider's Models & Pricing links above** for the exact model ID, supported regions (`global` vs. regional), and USD / 1M token rates (`input`, `cachedInput`, `output`).
+2. **Update the API Product** (`apigee_ctl.py product-get` → add a new single-entity `llmOperationGroup.operationConfigs[]` entry for the model, plus `routing.model.*` / `routing.tier.*` attributes if auto/tiered routing → `apigee_ctl.py product-apply`).
+3. **Update the environment KVM rate card** (`apigee_ctl.py kvm-put ai-gateway-config rate-card - --env $ENV < rate_card.json`) with `{"<base-model>": {"input": ..., "cachedInput": ..., "output": ...}}` — no proxy redeployment needed.
+4. **Only edit the proxy bundle** when adding a **new wire protocol / provider target** (create dedicated buffered + `-stream-target` `TargetEndpoint`s and one conditional `<Flow>` per new custom route, then run `validate_bundle.py --strict`).

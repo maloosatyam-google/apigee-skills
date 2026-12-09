@@ -101,6 +101,8 @@ Step 2 — exchange code for token (in the `/token` endpoint flow):
 
 Custom attributes on the authorization code are **automatically inherited** by the generated access token.
 
+- **Strict callback URI & default expiry (`1-18-0-apigee-8` / `1-18-0-apigee-9`):** `GenerateAuthorizationCode` enforces `<EnforceStrictCallbackURI>` and strict `redirect_uri` sub-resource matching; orgs can override the default OAuthV2 access token lifetime (when `<ExpiresIn>` is omitted) via `oauth_default_access_token_expiry_time_in_millis`.
+
 ### RefreshAccessToken
 
 ```xml
@@ -528,7 +530,7 @@ Validates XML payloads against structural constraints to prevent XML-based attac
 
 ## OASValidation
 
-Validates requests and responses against an OpenAPI 3.0 specification bundled with the proxy.
+Validates requests and responses against an **OpenAPI 3.0 or 3.1** (`1-18-0-apigee-11+`, Dec 2026) specification bundled with the proxy. Compiled specs are shared by content hash in runtime (`1-18-0-apigee-9+`).
 
 ### Basic Usage
 ```xml
@@ -565,6 +567,12 @@ Validates requests and responses against an OpenAPI 3.0 specification bundled wi
 | `<Source>` | Which message to validate: `request`, `response`, or `message` (auto-detects based on flow phase). | `request` |
 
 **Important:** Body validation only applies to `application/json` content. Non-JSON bodies pass validation automatically without being checked.
+
+### Runtime Security & Egress Notes (`1-18-0-apigee-9` – `1-18-0-apigee-11`)
+- **Kubernetes egress block:** Message Processors block outbound HTTP from `TargetEndpoint`, `ServiceCallout`, and JavaScript `httpClient` to `cluster.local` hostnames (including short service names resolved via pod DNS search domains).
+- **TLS & JWKS hardening:** `TargetServer <SSLInfo><CommonName>` is enforced on forward-proxy `CONNECT` tunnels; JWKS HTTPS fetches fail closed on TLS errors by default.
+- **`GenerateJWT` / `GenerateJWS`:** Setting `b64` in `<AdditionalHeaders>` is rejected (`1-18-0-apigee-7+`; use `<UnencodedPayload>` in `GenerateJWS`); unset `AdditionalHeaders` variables with `<IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>` no longer fail (`1-18-0-apigee-11+`).
+- **Observability & Tracing:** Envoy `ext_proc` spans continue inbound W3C/B3 trace context (`processing_mode` analytics dimension distinguishes standard proxy vs. extension-processor traffic); the **Apigee API Health & Availability** dashboard is GA in Cloud Monitoring (Traffic RPS, 5xx Error Rate, p95 Latency, filterable by `project_id`, `location`, `proxy_name`).
 
 ## GraphQL Policy
 

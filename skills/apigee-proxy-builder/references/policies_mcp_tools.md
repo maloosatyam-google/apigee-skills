@@ -4,6 +4,19 @@ How to put Apigee in front of **MCP servers** (Model Context Protocol, JSON-RPC 
 streamable HTTP) so that agents get per-tool authorization, per-tool quota, business-rule
 limits and audit logging. The pattern comes from production MCP proxies.
 
+## 0. Root `<APIProxy>` Manifest: `<ProxyOperationMode>MCP</ProxyOperationMode>`
+
+Declare `<ProxyOperationMode>MCP</ProxyOperationMode>` on `<APIProxy>` (`1-18-0-apigee-8+`, Nov 2026): Apigee automatically recognizes the proxy as an MCP proxy regardless of its basepath and formats gateway responses as JSON-RPC 2.0 envelopes.
+
+```xml
+<APIProxy revision="1" name="banking-mcp">
+  <ProxyOperationMode>MCP</ProxyOperationMode>
+  <DisplayName>banking-mcp</DisplayName>
+  <BasePaths>/banking/mcp</BasePaths>
+  ...
+</APIProxy>
+```
+
 ## 1. ParsePayload (`PP-`)
 
 ```xml
@@ -20,13 +33,14 @@ Variables it sets (prefix `parsepayload.{policyName}.`):
 | Variable | Example |
 |---|---|
 | `operation` | `tools/call/get_weather`, `tools/list` |
-| `json-rpc.request.method` | `tools/call`, `tools/list`, `initialize`, `ping`, `notifications/initialized` |
+| `json-rpc.request.method` | `tools/call`, `tools/list`, `initialize`, `ping`, `server/discover`, `notifications/initialized`, `notifications/roots/list_changed` |
 | `json-rpc.request.id` | `req_001` |
 | `json-rpc.request.params.name` | `get_weather` |
 | `json-rpc.request.params.arguments.{arg}` | `San Francisco, CA` |
 
 `operation` is what **API product `payloadOperationGroup`** matches on. This means
 VerifyAPIKey (and Quota with `UseQuotaConfigInAPIProduct`) authorizes **per tool**, not per path.
+As of `1-18-0-apigee-11` (Dec 2026), `ParsePayload` with `Protocol=MCP` accepts `server/discover` and `notifications/roots/list_changed` in PreFlow without rejecting them.
 ParsePayload is an Extensible policy. Avoid combining it with request streaming.
 
 ## 2. API product: per-tool entitlement and quota
@@ -68,6 +82,8 @@ products (support, operations, admin, insights) are therefore just different lis
 
 - **Combining MCP with REST / LLM on one API Product (`1-18-0-apigee-4`+, Aug 2026):** A single API Product can combine `payloadOperationGroup` (MCP JSON-RPC operations) with a REST `operationGroup` or `llmOperationGroup` without rejecting REST/LLM traffic with `401`.
 - **API hub MCP observability & governance (`2026`):** API hub's **Tool performance** dashboard reports MCP tool traffic, throughput, payload sizes, and latency by MCP server, deployment, and tool name; register MCP proxies in API hub with the `service_type` system attribute (`Code`, `Model`, `Agent`, or `Skill`).
+- **OpenAPI tool argument placement (Apigee X, Oct 2026):** `in: header` parameters are sent as request headers (exact parameter name), `in: cookie` parameters are sent in the `Cookie` header (`name=value; ...`), and `in: query`/`in: path` remain in query/path. All parameters stay in the tool's `inputSchema` and values are RFC 3986 percent-encoded. **Cookie caveat:** supplying any `in: cookie` argument replaces the entire backend `Cookie` header with only the declared cookies (declare all required cookies as `in: cookie`). Redeploy existing MCP proxies to adopt this routing.
+- **Expanded MCP tool capacity (Apigee X, Dec 2026):** The previous fixed 1,000-tool per-org limit is removed; capacity is size-bounded by OpenAPI spec file size, MCP proxy bundle size, and `tools/list` response size per hostname.
 
 ## 3. Reference ProxyEndpoint
 
@@ -85,6 +101,7 @@ products (support, operations, admin, insights) are therefore just different lis
           or parsepayload.PP-MCP.json-rpc.request.method = "tools/call"
           or parsepayload.PP-MCP.json-rpc.request.method = "initialize"
           or parsepayload.PP-MCP.json-rpc.request.method = "ping"
+          or parsepayload.PP-MCP.json-rpc.request.method = "server/discover"
           or parsepayload.PP-MCP.json-rpc.request.method StartsWith "notifications/")</Condition>
       </Step>
       <!-- 2. Key + quota only on tools/*: the MCP handshake stays keyless, otherwise clients break -->

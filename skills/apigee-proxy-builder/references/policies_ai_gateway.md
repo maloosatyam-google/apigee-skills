@@ -17,7 +17,7 @@ against a production AI Gateway proxy. Every example works as written. Swap the
 | `ParsePayload` | `PP-` | Request | Parse MCP / JSON-RPC 2.0 bodies into variables. See `policies_mcp_tools.md` |
 | `TraceCapture` (Preview) | `TC-` | Any | Add custom variables to distributed traces |
 | `DecodeJWT` | `DJWT-` | Request | Read caller claims for **attribution** (no signature check) |
-| `OASValidation` | `OAS-` | Request | Validate the request against OpenAPI, **including the body** |
+| `OASValidation` | `OAS-` | Request | Validate the request against OpenAPI 3.0 / **3.1** (`1-18-0-apigee-11+`), **including the body** |
 
 > [!IMPORTANT]
 > LLMTokenQuota, PromptTokenLimit, SanitizeUserPrompt, SanitizeModelResponse,
@@ -25,6 +25,44 @@ against a production AI Gateway proxy. Every example works as written. Swap the
 > licence or cost implications. LLMTokenQuota and PromptTokenLimit are available on Apigee X but
 > **not on hybrid**. The Apigee runtime service account needs `roles/modelarmor.user` for
 > the Sanitize policies and `roles/aiplatform.user` for the semantic cache policies.
+
+---
+
+## 0. Native LLM API Proxies (`<ProxyOperationMode>LLM</ProxyOperationMode>` & `<LLMResponse>`)
+
+Available in Apigee X **`1-18-0-apigee-11+` (GA, Dec 2026)**, declare `<ProxyOperationMode>LLM</ProxyOperationMode>` on the root `<APIProxy>` manifest to mark a proxy as a native LLM proxy (no special `gcloud` or Terraform flags needed; validated at import time with HTTP 400 on invalid values; stored per revision):
+
+```xml
+<APIProxy revision="1" name="my-llm-gateway">
+  <ProxyOperationMode defaultFormat="OPENAI_CHAT_COMPLETIONS">LLM</ProxyOperationMode>
+  <DisplayName>my-llm-gateway</DisplayName>
+  <BasePaths>/ai/v1</BasePaths>
+  ...
+</APIProxy>
+```
+
+- **Supported `defaultFormat` values:** `OPENAI_CHAT_COMPLETIONS`, `GEMINI_GENERATE_CONTENT`, `GEMINI_CHAT_COMPLETIONS`, `ANTHROPIC_MESSAGES`.
+- **When to set `defaultFormat`:**
+  - Always set `defaultFormat` if you want Apigee to format **request-path faults** (`VerifyAPIKey`, `OAuthV2`, `Quota`, `SpikeArrest`) into the provider's native error envelope — on the request path Apigee has not yet routed to a target, so omitting `defaultFormat` yields a generic error.
+  - Always set `defaultFormat` on multi-provider proxies, custom OpenAI-compatible backends, or dynamically assigned `target.url` proxies — if a static target URL does not match a known provider (`api.openai.com`, Vertex OpenAI/Gemini/Anthropic endpoints) and `defaultFormat` is omitted, **deployment is rejected**.
+- **Automatic token usage in Analytics & observability:**
+  - An LLM proxy automatically captures token usage from model responses and reports it to Apigee Analytics (`ai_llm_prompt_token_count`, `ai_llm_response_token_count`, `ai_llm_model_name`, `ai_llm_model_provider`).
+  - Every gateway-formatted response carries the `X-Apigee-LLM-Intercept-Reason` header and populates the `llmresponse.source` and `llmresponse.content` flow variables (readable in downstream policies, `PostClientFlow` `MessageLogging`, and Debug traces).
+  - Controlled by Message Processor property `proxy.operation.mode.processing.enabled` (default `true`).
+- **Custom provider-native responses with `AssignMessage <LLMResponse>`:**
+  ```xml
+  <AssignMessage name="AM-QuotaFriendly">
+    <AssignTo createNew="false" transport="http" type="response"/>
+    <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+    <LLMResponse>
+      <Message>You've hit your daily token limit. Please retry later.</Message>
+      <FinishReason>stop</FinishReason>  <!-- stop (default) | max_tokens | safety | tool_call | other -->
+      <Reason>quota_friendly</Reason>    <!-- emitted in X-Apigee-LLM-Intercept-Reason -->
+      <StatusCode>429</StatusCode>       <!-- <400 = provider success envelope; >=400 = error envelope (default 200) -->
+    </LLMResponse>
+  </AssignMessage>
+  ```
+  **Important:** `<LLMResponse>` takes effect **only** on proxies declaring `<ProxyOperationMode>LLM</ProxyOperationMode>`, and **cannot** be authored inline inside `RaiseFault` — author a named `AssignMessage` policy and reference it from a `<FaultRule>` (or directly from `RaiseFault`).
 
 ---
 
@@ -52,6 +90,7 @@ against a production AI Gateway proxy. Every example works as written. Swap the
 - Guard the step: `<Condition>flow.userPrompt != null and flow.userPrompt != ""</Condition>`.
   An empty prompt otherwise raises `FailedToExtractUserPrompt`.
 - `continueOnError="false"` blocks the request (fault `steps.sanitize.user.prompt.response.FilterMatched`).
+- As of `1-18-0-apigee-9` (Nov 2026), both `SanitizeUserPrompt` and `SanitizeModelResponse` automatically forward the `MA-Client-Correlation-Id` header to Model Armor for end-to-end request correlation.
 - Variables: `SanitizeUserPrompt.{policy}.filterMatchState`, `.promptInjectionDetected`,
   `.promptInjectionConfidence`, `.raiMatchesFound`, `.maliciousURIsDetected`, `.csamFilterMatched`,
   `.invocationResult`, `.failed`.
@@ -174,14 +213,15 @@ values are only a fallback. When `LLMTokenQuota` and `PromptTokenLimit` execute,
 "llmOperationGroup": {
   "operationConfigs": [
     { "apiSource": "ai-gateway-v1",
-      "llmOperations": [ { "resource": "/models/gemini-3.6-flash:*", "methods": ["POST"], "model": "gemini-3.6-flash" } ],
+      "llmOperations": [ { "resource": "/models/gemini-3.6-flash:generateContent", "methods": ["POST"], "model": "gemini-3.6-flash" } ],
       "llmTokenQuota": { "limit": "10000", "interval": "1", "timeUnit": "minute" } },
     { "apiSource": "ai-gateway-v1",
-      "llmOperations": [ { "resource": "/auto", "methods": ["POST"], "model": "auto" } ],
+      "llmOperations": [ { "resource": "/models/auto:generateContent", "methods": ["POST"], "model": "auto" } ],
       "llmTokenQuota": { "limit": "50000", "interval": "1", "timeUnit": "minute" } }
   ]
 }
 ```
+> **No redundant `operationGroup` or `/**` needed:** `llmOperationGroup` authorizes LLM inference routes directly on its own — do **not** add a catch-all `operationGroup` with `/**`. Only include `operationGroup` alongside `llmOperationGroup` for explicit authenticated non-LLM routes (such as `GET /v1/models` or `POST /v1/messages/count_tokens`), using the exact same `apiSource` proxy name.
 
 **Defects found in production (avoid these):**
 1. **Mismatched `Identifier`, `SharedName` or `LLMModelSource` between the pair.** The enforcer
@@ -195,7 +235,8 @@ values are only a fallback. When `LLMTokenQuota` and `PromptTokenLimit` execute,
 3. **Key per user, not per app,** when many people share one app credential. Otherwise one
    person's usage triggers 429s for everyone (`<Identifier ref="flow.emailId"/>`).
 4. **Skip the count on semantic-cache hits** (`flow.cached != "true"`). A cached answer should not
-   use up quota.
+   use up quota. As of `1-18-0-apigee-8` (Nov 2026), Apigee also automatically excludes responses served by `SemanticCacheLookup` from `LLMTokenQuota` and records no `ai_llm_response_token_count` for them.
+   (Also in `1-18-0-apigee-11`, `VerifyAPIKey`/`VerifyAccessToken` no longer fail with an internal error when matching an LLM operation with no `model` in the API product; `apiproduct.operation.llmTokenQuota.model` is simply left unset.)
 5. **`ratelimit.{CountOnly}.allowed.count` is `Long.MAX_VALUE`.** For "x% used" warnings, read
    the limit from `verifyapikey.{VA}.apiproduct.developer.llmQuota.limit` instead.
 6. **For SSE streaming (`<EventFlow content-type="text/event-stream"><Response>`), add a separate CountOnly policy (`LTQ-TokenCountSSE`) sharing the exact same `<SharedName>`, `<Identifier>`, and `<LLMModelSource>`:**
@@ -272,8 +313,8 @@ Variables: `ratelimit.{policy}.used.count`, `.allowed.count`, `.exceed.count`, `
   `AM-SetCacheHitExpected` (flow.cached=true, HIT) before SCL → `AM-SetCacheMiss` (false, MISS) in the
   **TargetEndpoint PreFlow**, which only runs on a miss. Do **not** guard ProxyEndpoint conditional
   flows on `flow.cached`, because it still reads "true" there on a miss.
-- The cache key is the prompt only. The model is **not** part of the key, so do not route the
-  request (for example with a classifier callout) before the lookup.
+- **Composite `CacheKey` partitioning (`1-18-0-apigee-11+`, Dec 2026):** `SemanticCacheLookup` and `SemanticCachePopulate` support a configurable composite `CacheKey` to isolate semantic cache partitions across **tenants, users, and models** (previously the cache key was prompt-only). If you do not configure a composite key, the prompt alone is searched so do not route before lookup. Check the `SemanticCacheLookup` / `SemanticCachePopulate` policy reference on `cloud.google.com/apigee` for the exact `<CacheKey>` child schema before enabling partitioning.
+- **Missing cache resilience (`1-18-0-apigee-11+`):** `SemanticCacheLookup` no longer hangs when its backing cache does not exist; the request falls through to the target as a cache miss.
 - Make it opt-in, for example with header `x-use-cache: true`, and **bypass semantic cache on SSE streaming requests** (`flow.is_streaming != "true"`) because `SemanticCacheLookup` returns a buffered `application/json` payload (not `text/event-stream`) and `SemanticCachePopulate` reads buffered `response.content` (empty during SSE). Use `continueOnError="true"` so a
   Vector Search outage degrades to a miss.
 - Faults: `steps.semanticcache.lookup.{EmbeddingsAPIFailed|VectorSearchAPIFailed|FailedToExtractUserPrompt|...}`,
@@ -372,6 +413,45 @@ validates only the path and parameters.
 </OASValidation>
 ```
 
+**Per-request cost calculation (input, context-cached input, output & thinking tokens).**
+Keep a single JSON rate card in an **environment KVM** (`input`, `cachedInput`, `output` in USD per 1M tokens, plus a `"default"` fallback — never duplicate rates in a `PropertySet` or hardcode them in JS):
+
+```json
+{
+  "gemini-3.6-flash": { "input": 0.50, "cachedInput": 0.05, "output": 3.00 },
+  "claude-haiku-5-5": { "input": 1.00, "cachedInput": 0.10, "output": 5.00 },
+  "default":          { "input": 1.00, "cachedInput": 0.10, "output": 5.00 }
+}
+```
+
+```xml
+<!-- PreFlow Request: load the KVM rate card once so BOTH buffered PostFlow JS-CalculateCost
+     and SSE <EventFlow> JS can read flow.model_rates_json (KVMs cannot run inside <EventFlow>). -->
+<KeyValueMapOperations continueOnError="true" enabled="true" name="KVM-GetModelRates" mapIdentifier="ai-gateway-config">
+  <Scope>environment</Scope>
+  <ExpiryTimeInSecs>300</ExpiryTimeInSecs>
+  <Get assignTo="flow.model_rates_json">
+    <Key><Parameter>rate-card</Parameter></Key>
+  </Get>
+</KeyValueMapOperations>
+```
+
+Token mapping across providers (all normalized to `flow.promptTokenCount` = total prompt including cached, `flow.cachedTokenCount` = context-cached read tokens, `flow.candidatesTokenCount` = output tokens, `flow.thoughtsTokenCount` = thinking tokens):
+
+| Provider | Total prompt (`flow.promptTokenCount`) | Context-cached input (`flow.cachedTokenCount`) | Output + thinking |
+|---|---|---|---|
+| **Gemini** (`usageMetadata`) | `promptTokenCount` *(already includes cached)* | `cachedContentTokenCount` | `candidatesTokenCount` + `thoughtsTokenCount` |
+| **Anthropic Claude** (`usage`) | `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` *(Anthropic `input_tokens` is uncached only!)* | `cache_read_input_tokens` | `output_tokens` |
+| **OpenAI / Vertex OpenAI** (`usage`) | `prompt_tokens` *(already includes cached)* | `prompt_tokens_details.cached_tokens` | `completion_tokens` |
+
+Costing rules (`CalculateCost.js` — also available via `scaffold_ai_gateway.py --cost`):
+1. Clamp `cachedTokens = min(max(0, cachedTokens), promptTokens)` so malformed counts never produce a negative input cost.
+2. `uncachedInput = promptTokens - cachedTokens`; `effectiveOutput = candidatesTokens + thoughtsTokens`.
+3. `costUsd = ((uncachedInput * rate.input) + (cachedTokens * cachedRate) + (effectiveOutput * rate.output)) / 1_000_000` (`cachedRate` defaults to `rate.input` when `cachedInput` is omitted).
+4. Strip provider prefixes (`google/`, `anthropic/`) and `@YYYYMMDD` version suffixes before lookup; fall back to `"default"`.
+5. **Semantic-cache hits (`flow.cached = "true"`):** exact `"0.000000"` USD and `"0"` micro-dollars (no 1-micro floor). Real non-zero LLM calls floor `flow.tx_cost_micros` at `1`.
+6. **Missing or malformed KVM:** set `flow.cost_source = "unavailable: ..."` and leave `flow.tx_cost_usd` / `flow.tx_cost_micros` unset (so `QC-DeductBudget` skips deduction rather than charging a guessed rate).
+
 **Dollar budgets with Quota (read/write pair).** Count micro-dollars instead of requests.
 ```xml
 <!-- PreFlow: check only. Without EnforceOnly it adds weight=1 on every call. -->
@@ -405,13 +485,13 @@ PreFlow Request:
   → JS-ExtractPromptAndModel (flow.userPrompt, flow.quota_model) → VA-VerifyAPIKey
   → RF-StreamingNotSupported (if no SSE) → SUP-UserPrompt → [PTL-PromptTokenLimit]
   → MLC-EnforceMonetizationLimits → QC-EnforceBudgetLimit → RF-BudgetExceeded
-  → AM-RemoveAuthorization → AM-InitCacheStatus → AM-Prep<Provider>Direct
+  → AM-RemoveAuthorization → AM-InitCacheStatus → KVM-GetModelRates → AM-Prep<Provider>Direct
   → AM-SetCacheHitExpected + SCL-Semantic-Cache-Lookup   (opt-in header)
 Conditional flows (only on a cache miss):
   LLMTokenLimitFlow / AutoRoutingFlow: LTQ-TokenEnforce → KVM creds → AM router req → SC-ModelRouter → JS-AutoRouting
 TargetEndpoint PreFlow: AM-SetCacheMiss → AM-Route<Provider>Target (target.url, target.copy.pathsuffix=false)
-PostFlow Response (status 200):
-  EV-ModelResponse → KVM-GetModelRates → JS-CalculateCost → QC-DeductBudget (not cached)
+PostFlow Response (status 200, non-streaming):
+  EV-ModelResponse (incl. cached & thoughts) → JS-CalculateCost → QC-DeductBudget (not cached)
   → JS-AuditBudgetAccounting → LTQ-TokenCount (not cached) → JS-TokenQuotaThreshold
   → DC-ModelAnalytics → SCP-Semantic-Cache-Populate (not cached) → SMR-SanitizeModelResponse
   → AM-SetResponseHeaders (x-gateway-*)
@@ -420,4 +500,5 @@ DefaultFaultRule (AlwaysEnforce): DC-FaultAnalytics
 ```
 
 See also: [apigee-ai-gateway skill](../../apigee-ai-gateway/SKILL.md) |
+[provider docs, OpenAI mapping & pricing](../../apigee-ai-gateway/references/provider_docs_and_pricing.md) |
 [policies_mcp_tools.md](policies_mcp_tools.md) | [policies_traffic_management.md](policies_traffic_management.md)

@@ -124,6 +124,56 @@
 </TargetEndpoint>
 ```
 
+### Using Catch-All `/**` in API Products
+
+- **Problem**: Putting `"resource": "/**"` in an API Product's `operationGroup` or `llmOperationGroup`
+- **Impact**: Breaks least privilege by silently exposing every current and future subpath on the proxy (admin routes, debug endpoints, new tiers/models) to every key holding that product
+- **Fix**: Always enumerate **explicit named paths** in API Products (e.g., `/v1/chat/completions`, `/v1/models`, `/models/gemini-3.6-flash:generateContent`, `/low`, `/medium`, `/high`, `/orders`), and use single-segment **`/*`** **only** when a path segment is a dynamic ID that varies per request (e.g., `/orders/*`, `/users/*/invoices`, `/openai/deployments/*/chat/completions`). Enforced as a warning (fails `--strict`) by `validate_bundle.py`.
+
+```json
+// WRONG: opens every current and future path on the proxy
+"operations": [{ "resource": "/**", "methods": ["GET", "POST", "OPTIONS"] }]
+
+// CORRECT: explicit named paths; single-segment /* ONLY for dynamic IDs
+"operations": [
+  { "resource": "/v1/chat/completions", "methods": ["POST", "OPTIONS"] },
+  { "resource": "/v1/models", "methods": ["GET", "OPTIONS"] },
+  { "resource": "/openai/deployments/*/chat/completions", "methods": ["POST", "OPTIONS"] }
+]
+```
+
+### Combining Multiple Routes into One Conditional Flow
+
+- **Problem**: Grouping multiple distinct endpoints (e.g. `/low`, `/medium`, `/high` or `/users` and `/orders`) into a single `<Flow>` using `or`, `JavaRegex` alternation (`^/(low|medium|high)$`), or per-path `<Step>` conditions
+- **Impact**: Breaks per-endpoint policy isolation, obscures endpoints in the Apigee UI and `bundle_edit.py outline`, collapses Apigee Analytics flow breakdowns, and increases risk of unintended side effects when editing one route
+- **Fix**: Define a separate conditional `<Flow>` for each distinct route/endpoint, ordered before generic/catch-all flows (enforced by `validate_bundle.py --strict`)
+
+```xml
+<!-- WRONG: all routes collapsed into one flow -->
+<Flow name="TieredRoutes">
+  <Condition>(proxy.pathsuffix MatchesPath "/low") or (proxy.pathsuffix MatchesPath "/medium") or (proxy.pathsuffix MatchesPath "/high")</Condition>
+  <Request>
+    <Step><Name>AM-SetLow</Name><Condition>proxy.pathsuffix MatchesPath "/low"</Condition></Step>
+    <Step><Name>AM-SetMedium</Name><Condition>proxy.pathsuffix MatchesPath "/medium"</Condition></Step>
+    <Step><Name>AM-SetHigh</Name><Condition>proxy.pathsuffix MatchesPath "/high"</Condition></Step>
+  </Request>
+</Flow>
+
+<!-- CORRECT: one dedicated conditional <Flow> per route -->
+<Flow name="RouteLow">
+  <Condition>(proxy.pathsuffix MatchesPath "/low") and (request.verb = "POST")</Condition>
+  <Request><Step><Name>AM-SetLow</Name></Step></Request>
+</Flow>
+<Flow name="RouteMedium">
+  <Condition>(proxy.pathsuffix MatchesPath "/medium") and (request.verb = "POST")</Condition>
+  <Request><Step><Name>AM-SetMedium</Name></Step></Request>
+</Flow>
+<Flow name="RouteHigh">
+  <Condition>(proxy.pathsuffix MatchesPath "/high") and (request.verb = "POST")</Condition>
+  <Request><Step><Name>AM-SetHigh</Name></Step></Request>
+</Flow>
+```
+
 ### Not Using Shared Flows for Reusable Logic
 
 - **Problem**: Copy-pasting the same policy sequences across multiple proxies
