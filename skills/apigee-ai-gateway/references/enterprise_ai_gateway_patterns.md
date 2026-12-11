@@ -14,7 +14,7 @@ Production patterns for building a full-featured, multi-provider AI Gateway on A
 | **Automatic `429` / `5xx` fallback & multi-region circuit breaking** | TargetEndpoint `<FaultRules>` → `JS-PrepFallback` → `SC-FallbackModel` → `AM-ApplyFallbackResponse` + `<LoadBalancer><MaxFailures>` | `--fallback-model <model>` |
 | **Dynamic auto-routing (`/models/auto` & OpenAI `"model": "auto"`)** | Classifier `ServiceCallout` with dynamic categories (`routing.categories` + `routing.category_descriptions` on API product) | `--auto-route [--router-categories ...]` |
 | **Weighted canary / A-B model rollouts** | Sticky hash-based splitting driven by product attribute `routing.canary.rules` (zero proxy redeploy) | `--canary` |
-| **Input, context-cached input, output & thinking token costing** | Single KVM rate card (`{input, cachedInput, output}`) + `CalculateCost.js` + inline SSE costing | `--cost` |
+| **10-parameter multi-provider costing & regional routing** | Pre-flattened **sharded KVM** (`compile_rate_card.py` → `model__*`, `provider__*`, `rate__defaults` `<2 KB`/shard, `O(1)` lookup in `PostFlow/Request`) + shared `jsc://CostEngine.js` (buffered & SSE, PTU ROI, CUD discounts, regional multipliers, service tiers, context cliffs, off-peak UTC, grounding) | `--cost` |
 | **Virtual keys with hard/soft dollar spend caps** | Developer Apps + API Products (`developer.budget.*`) + `QC-EnforceBudgetLimit` / `RF-BudgetExceeded` / `QC-DeductBudget` + `JS-BudgetStatus` | `--budget` |
 | **Token quotas & prompt surge protection** | Native `LLMTokenQuota` (EnforceOnly + buffered/SSE CountOnly) + `PromptTokenLimit` | `--token-quota --prompt-token-limit 5000pm` |
 | **Prompt & live-stream safety guardrails** | Model Armor `SanitizeUserPrompt` + `SanitizeModelResponse` (`<ContinuousScan>true</ContinuousScan>` over SSE) | `--armor-region <region>` |
@@ -97,11 +97,15 @@ To route requests directly to **OpenAI** (`api.openai.com`), **Anthropic 1P** (`
 
 Apigee's equivalent to LiteLLM / Portkey virtual keys is **Developer App + API Product attributes + micro-dollar `Quota` pair**:
 - **Create an expiring virtual key** via `apigee_ctl.py app-create team@example.com proj-bot --product "<product>" --key-expires-in-ms 2592000000 --create-developer`.
-- **Configure hard & soft caps per product** (no proxy redeploy):
+- **Configure hard & soft caps + FinOps policy per product** (no proxy redeploy; keep total product attributes **`<= 18`** — Apigee X's hard limit!):
+  - `finops.policy` (single consolidated JSON attribute): `{"billingMode":"payg"|"ptu","discountMultiplier":0.85,"region":"global","allowRegionOverride":true}` — supports PTU `$0` marginal billing while preserving `flow.list_cost_usd` for PTU ROI tracking, and enterprise CUD discounts or chargeback markups.
   - `developer.budget.limit`: micro-dollars (`"100000000"` = `$100.00`)
   - `developer.budget.interval` / `developer.budget.timeunit`: `"1"` / `"month"` (or `"day"`)
   - `developer.budget.warn_pct`: `"80"` (triggers `x-gateway-budget-warning: true` header at 80% spend)
-- **Runtime pipeline:** `QC-EnforceBudgetLimit` (`EnforceOnly=true`, `continueOnError="true"`) + `RF-BudgetExceeded` (HTTP 429) in `PreFlow` → `JS-CalculateCost` → `QC-DeductBudget` (`<Weight ref="flow.tx_cost_micros"/>`, skipped on semantic-cache hits) → `JS-BudgetStatus` in `PostFlow`.
+- **Runtime pipeline:** `QC-EnforceBudgetLimit` (`EnforceOnly=true`, `continueOnError="true"`) + `RF-BudgetExceeded` (HTTP 429) in `PreFlow` → `JS-PrepRateLookup` + `KVM-GetModelRates` (sharded `O(1)` lookup) in **`PostFlow/Request`** → [optional fallback shard refresh in `PostFlow/Response` when `flow.fallback_used = "true"`] → `JS-CalculateCost` (`<IncludeURL>jsc://CostEngine.js</IncludeURL>`) → `QC-DeductBudget` (`<Weight ref="flow.tx_cost_micros"/>`, skipped on semantic-cache hits & PTU) → `JS-BudgetStatus` in `PostFlow/Response`.
+- **Sharded KVM hot-sync (`compile_rate_card.py`):**
+  - Why shard? Apigee X caps individual KVM entries at **10 KB** (a 90-model multi-provider catalog exceeds 13 KB). Pre-flattening provider rules into self-contained ~250 B `model__<m>` shards lets `CostEngine.js` execute **one tiny `JSON.parse()`** on the 99% home-provider hit path (~5× faster than monolithic parsing), lazily parsing `provider__<p>` only on cross-cloud serving (e.g., `gpt-4o` on Azure or Claude on Bedrock) and `rate__defaults` only on uncataloged models.
+  - Sync updated rates with zero proxy redeployment: `python3 skills/apigee-ai-gateway/scripts/compile_rate_card.py --input rate_card.json --sync --org $ORG --env $ENV --kvm ai-gateway-config --prune`.
 
 ---
 

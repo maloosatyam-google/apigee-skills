@@ -413,44 +413,40 @@ validates only the path and parameters.
 </OASValidation>
 ```
 
-**Per-request cost calculation (input, context-cached input, output & thinking tokens).**
-Keep a single JSON rate card in an **environment KVM** (`input`, `cachedInput`, `output` in USD per 1M tokens, plus a `"default"` fallback — never duplicate rates in a `PropertySet` or hardcode them in JS):
+**Per-request cost calculation (Pre-Flattened Sharded KVM + 10-Parameter `CostEngine.js`).**
+Never store a large multi-provider rate catalog in a single KVM entry: Apigee X enforces a **10 KB max value size per KVM entry**, and parsing the whole catalog in Rhino JS on every call burns CPU. Instead, compile canonical `rate_card.json` (`defaults`, `providers`, `models`) with [`compile_rate_card.py`](../../apigee-ai-gateway/scripts/compile_rate_card.py) into self-contained, URL-safe (`[A-Za-z0-9._-]+`), `<2 KB` shards (`avg ~250 B`):
 
-```json
-{
-  "gemini-3.6-flash": { "input": 0.50, "cachedInput": 0.05, "output": 3.00 },
-  "claude-haiku-5-5": { "input": 1.00, "cachedInput": 0.10, "output": 5.00 },
-  "default":          { "input": 1.00, "cachedInput": 0.10, "output": 5.00 }
-}
-```
+- **`rate__defaults`** — pre-resolved fallback model shard (parsed only if an uncataloged model ID is invoked).
+- **`provider__<billingProvider>`** — provider regional/service-tier rules (parsed lazily **only** on cross-cloud serving, e.g. `gpt-4o` on Azure or Claude on AWS Bedrock).
+- **`model__<baseModel>`** — pre-merged self-contained shard (base rates, provider `regionalMultiplier` / `regionMultipliers`, `serviceTiers`, `contextTiers`, `offPeak`, sparse per-model `regions` overrides, and explicit `cacheWriteInput`/`cacheWrite1hInput`). On the 99% home-provider hit path, `CostEngine.js` executes **one ~250 B `JSON.parse()`** (~5× faster than monolithic parsing).
 
 ```xml
-<!-- PreFlow Request: load the KVM rate card once so BOTH buffered PostFlow JS-CalculateCost
-     and SSE <EventFlow> JS can read flow.model_rates_json (KVMs cannot run inside <EventFlow>). -->
+<!-- Attach JS-PrepRateLookup + KVM-GetModelRates in ProxyEndpoint <PostFlow><Request>
+     (NOT PreFlow!), AFTER /auto, canary, and /v1/embeddings resolve the final model & region,
+     yet BEFORE <TargetEndpoint> so SSE <EventFlow> has all shards in memory without using an EventFlow slot.
+     Re-run both in <PostFlow><Response> conditioned on flow.fallback_used = "true". -->
 <KeyValueMapOperations continueOnError="true" enabled="true" name="KVM-GetModelRates" mapIdentifier="ai-gateway-config">
   <Scope>environment</Scope>
   <ExpiryTimeInSecs>300</ExpiryTimeInSecs>
-  <Get assignTo="flow.model_rates_json">
-    <Key><Parameter>rate-card</Parameter></Key>
+  <Get assignTo="flow.rate_shard_model">
+    <Key><Parameter ref="flow.kvm_key_model"/></Key>
+  </Get>
+  <Get assignTo="flow.rate_shard_provider">
+    <Key><Parameter ref="flow.kvm_key_provider"/></Key>
+  </Get>
+  <Get assignTo="flow.rate_shard_defaults">
+    <Key><Parameter>rate__defaults</Parameter></Key>
   </Get>
 </KeyValueMapOperations>
 ```
 
-Token mapping across providers (all normalized to `flow.promptTokenCount` = total prompt including cached, `flow.cachedTokenCount` = context-cached read tokens, `flow.candidatesTokenCount` = output tokens, `flow.thoughtsTokenCount` = thinking tokens):
+Share a single Rhino ES5 evaluator via `<IncludeURL>jsc://CostEngine.js</IncludeURL>` ONLY on response/SSE policies (`JS-CalculateCost`, `JS-StreamMetrics`, `JS-FormatClaudeStream` — keep request-phase `JS-PrepRateLookup` standalone without `<IncludeURL>`):
 
-| Provider | Total prompt (`flow.promptTokenCount`) | Context-cached input (`flow.cachedTokenCount`) | Output + thinking |
-|---|---|---|---|
-| **Gemini** (`usageMetadata`) | `promptTokenCount` *(already includes cached)* | `cachedContentTokenCount` | `candidatesTokenCount` + `thoughtsTokenCount` |
-| **Anthropic Claude** (`usage`) | `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` *(Anthropic `input_tokens` is uncached only!)* | `cache_read_input_tokens` | `output_tokens` |
-| **OpenAI / Vertex OpenAI** (`usage`) | `prompt_tokens` *(already includes cached)* | `prompt_tokens_details.cached_tokens` | `completion_tokens` |
-
-Costing rules (`CalculateCost.js` — also available via `scaffold_ai_gateway.py --cost`):
-1. Clamp `cachedTokens = min(max(0, cachedTokens), promptTokens)` so malformed counts never produce a negative input cost.
-2. `uncachedInput = promptTokens - cachedTokens`; `effectiveOutput = candidatesTokens + thoughtsTokens`.
-3. `costUsd = ((uncachedInput * rate.input) + (cachedTokens * cachedRate) + (effectiveOutput * rate.output)) / 1_000_000` (`cachedRate` defaults to `rate.input` when `cachedInput` is omitted).
-4. Strip provider prefixes (`google/`, `anthropic/`) and `@YYYYMMDD` version suffixes before lookup; fall back to `"default"`.
-5. **Semantic-cache hits (`flow.cached = "true"`):** exact `"0.000000"` USD and `"0"` micro-dollars (no 1-micro floor). Real non-zero LLM calls floor `flow.tx_cost_micros` at `1`.
-6. **Missing or malformed KVM:** set `flow.cost_source = "unavailable: ..."` and leave `flow.tx_cost_usd` / `flow.tx_cost_micros` unset (so `QC-DeductBudget` skips deduction rather than charging a guessed rate).
+1. **Fast-path response extraction:** Extract scalar usage & billing fields in compiled Java (`EV-ModelResponse`: `usageMetadata.trafficType`; `EV-OpenAIResponse`: `$.service_tier`, `prompt_cache_hit_tokens`, `audio_tokens`, `image_tokens`, `reasoning_tokens`), and gate JS `JSON.parse(response.content)` behind fast `.indexOf()` substring checks (`"AUDIO"`, `"IMAGE"`, `"webSearchQueries"`, `"web_search_call"`, `"billed_units"`) — eliminating JS body parsing on 99.9% of buffered text/embedding calls.
+2. **10 composable pricing parameters:** Uncached text input, cache-read input, explicit `5m` (`1.25x`) / `1h` (`2.0x`) cache-write input (Anthropic/Bedrock only; Vertex/OpenAI/Mistral/xAI implicit caching has **no** write markup), `AUDIO` & `IMAGE` input/output, visible output + reasoning/thinking (auto-detecting additive Vertex vs. inclusive OpenAI 1P), `contextTiers[]` (`gtTokens` `>200k` Gemini/Claude and `gteTokens` `>=200k` xAI), regional multipliers (`1.1x` Vertex single-region, Bedrock `global.` `0.9x`, Azure `x-ms-region`), service tiers (`priority` `1.8x` Vertex / `2.0x` OpenAI & xAI, `flex` `0.5x`), off-peak UTC windows (DeepSeek Mon–Fri peak vs. `0.5x` off-peak/weekends), and web-search/grounding fees.
+3. **Authoritative telemetry & `finops.policy`:** Preserve upstream `X-Vertex-AI-LLM-Request-Type` / `X-Vertex-AI-LLM-Shared-Request-Type` and reconcile from `usageMetadata.trafficType`, OpenAI `$.service_tier`, and Azure `x-ms-region`. Consolidate product FinOps knobs into a single JSON attribute `finops.policy` (`{"billingMode":"payg"|"ptu","discountMultiplier":1.0,"region":"global","allowRegionOverride":true}`) to stay under Apigee X's **18-attribute API Product limit**.
+4. **Zero-cost & fail-safe rules:** Semantic-cache hits (`flow.cached = "true"`) and `billingMode = "ptu"` cost exact `"0.000000"` USD / `"0"` micros (`ptu` preserves `flow.list_cost_usd` to measure PTU ROI). Real non-zero PayGo calls floor `flow.tx_cost_micros` at `1`. Missing/malformed shards set `flow.cost_source = "unavailable: ..."` and leave cost unset so `QC-DeductBudget` never charges a guessed price.
+5. **Snapshot normalization (`PrepRateLookup.js`):** Strip Vertex `@YYYYMMDD`, OpenAI/Azure `-YYYY-MM-DD`, Anthropic `-YYYYMMDD`/`-vN`, Bedrock `:0` & region prefixes (`bedrock/<reg>/`, `global.|us.|eu.|apac.|au.`), and normalize Mistral `-YYMM` aliases → `*-latest`.
 
 **Dollar budgets with Quota (read/write pair).** Count micro-dollars instead of requests.
 ```xml
@@ -485,13 +481,15 @@ PreFlow Request:
   → JS-ExtractPromptAndModel (flow.userPrompt, flow.quota_model) → VA-VerifyAPIKey
   → RF-StreamingNotSupported (if no SSE) → SUP-UserPrompt → [PTL-PromptTokenLimit]
   → MLC-EnforceMonetizationLimits → QC-EnforceBudgetLimit → RF-BudgetExceeded
-  → AM-RemoveAuthorization → AM-InitCacheStatus → KVM-GetModelRates → AM-Prep<Provider>Direct
+  → AM-RemoveAuthorization → AM-InitCacheStatus → AM-Prep<Provider>Direct
   → AM-SetCacheHitExpected + SCL-Semantic-Cache-Lookup   (opt-in header)
 Conditional flows (only on a cache miss):
   LLMTokenLimitFlow / AutoRoutingFlow: LTQ-TokenEnforce → KVM creds → AM router req → SC-ModelRouter → JS-AutoRouting
-TargetEndpoint PreFlow: AM-SetCacheMiss → AM-Route<Provider>Target (target.url, target.copy.pathsuffix=false)
+PostFlow Request: JS-PrepRateLookup → KVM-GetModelRates (O(1) sharded lookup after final model/region resolved)
+TargetEndpoint PreFlow: AM-SetCacheMiss → AM-Route<Provider>Target (target.url with {flow.vertex_host}/{flow.vertex_location}, target.copy.pathsuffix=false)
 PostFlow Response (status 200, non-streaming):
-  EV-ModelResponse (incl. cached & thoughts) → JS-CalculateCost → QC-DeductBudget (not cached)
+  EV-ModelResponse (incl. trafficType/cached/thoughts) → [JS-PrepRateLookup + KVM-GetModelRates on fallback]
+  → JS-CalculateCost (CostEngine.js) → QC-DeductBudget (not cached/PTU)
   → JS-AuditBudgetAccounting → LTQ-TokenCount (not cached) → JS-TokenQuotaThreshold
   → DC-ModelAnalytics → SCP-Semantic-Cache-Populate (not cached) → SMR-SanitizeModelResponse
   → AM-SetResponseHeaders (x-gateway-*)

@@ -152,9 +152,12 @@ class Scaffolds(Base):
         self.assertIn("x-gateway-cached-tokens", hdrs)
         self.assertIn("x-gateway-cost-usd", hdrs)
         rc = json.load(open(os.path.join(out, "rate_card.json")))
-        self.assertIn("cachedInput", rc["gemini-3.6-flash"])
-        self.assertIn("cachedInput", rc["claude-haiku-5-5"])
-        self.assertIn("cachedInput", rc["default"])
+        self.assertIn("cachedInput", rc["models"]["gemini-3.6-flash"])
+        self.assertIn("cachedInput", rc["models"]["claude-haiku-5-5"])
+        self.assertIn("cachedInput", rc["defaults"]["defaultModel"])
+        shards = json.load(open(os.path.join(out, "rate_shards.json")))
+        self.assertIn("model__gemini-3.6-flash", shards)
+        self.assertIn("rate__defaults", shards)
         self.assertLess(xml.index('name="HealthProbe"'), xml.index('name="AutoRoutingFlow"'))
         self.assertLess(xml.index('name="ListModels"'), xml.index('name="AutoRoutingFlow"'))
         self.assertLess(xml.index('name="AutoRoutingFlow"'), xml.index('name="OpenAIAutoRoutingFlow"'))
@@ -217,8 +220,11 @@ class Scaffolds(Base):
         self.assertFalse(os.path.exists(os.path.join(out, "apiproxy/targets/gemini-vertex-stream-target.xml")))
         self.assertFalse(os.path.exists(os.path.join(out, "apiproxy/targets/claude-vertex-stream-target.xml")))
         self.assertTrue(os.path.isfile(os.path.join(out, "apiproxy/policies/RF-StreamingNotSupported.xml")))
+        init_xml = open(os.path.join(out, "apiproxy/policies/AM-InitCacheStatus.xml")).read()
+        self.assertIn("<Value>us-central1</Value>", init_xml)
+        self.assertIn("<Value>us-central1-aiplatform.googleapis.com</Value>", init_xml)
         route = open(os.path.join(out, "apiproxy/policies/AM-RouteGeminiTarget.xml")).read()
-        self.assertIn("https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/", route)
+        self.assertIn("https://{flow.vertex_host}/v1/projects/p/locations/{flow.vertex_location}/", route)
 
     def test_ai_gateway_custom_router_categories(self):
         out = self.p("ai_cats")
@@ -277,8 +283,9 @@ class Scaffolds(Base):
 class AiJavaScript(Base):
     HARNESS = r"""
 const fs=require('fs'), assert=require('assert');
-function run(f, vars, props){ const c={v:Object.assign({},vars),getVariable(k){return this.v[k]},setVariable(k,x){this.v[k]=x}};
-  new Function('context','properties',fs.readFileSync(f,'utf8'))(c,props||{}); return c.v; }
+function run(f, vars, props, inc){ const c={v:Object.assign({},vars),getVariable(k){return this.v[k]},setVariable(k,x){this.v[k]=x}};
+  const src=(inc?(inc.map(p=>fs.readFileSync(p,'utf8')).join('\n')+'\n'):'')+fs.readFileSync(f,'utf8');
+  new Function('context','properties',src)(c,props||{}); return c.v; }
 const J=process.argv[2];
 let v=run(J+'/ClaudeRequestPrep.js',{"request.content":JSON.stringify({systemInstruction:{parts:[{text:"S"}]},
   contents:[{role:"user",parts:[{text:"hi"}]},{role:"model",parts:[{functionCall:{name:"w",args:{c:1}}}]},
@@ -338,51 +345,77 @@ sm=run(J+'/StreamMetrics.js',Object.assign(sm,{"response.event.current.data":JSO
 assert.strictEqual(sm["flow.stream_done"],"true"); assert.strictEqual(sm["flow.thoughtsTokenCount"],"4"); assert.strictEqual(sm["flow.responseText"],"Hi!");
 sm=run(J+'/StreamMetrics.js',Object.assign(sm,{"response.event.current.data":"data: [DONE]"}));
 assert.strictEqual(sm["flow.stream_done"],"false");
-// Cost calculation (CalculateCost.js): uncached input, context-cached input, output + thinking, semantic-cache hit, KVM errors
-const card=JSON.stringify({
-  "gemini-3.6-flash":{input:2.0,cachedInput:0.2,output:10.0,tier:"medium"},
-  "claude-haiku-5-5":{input:1.0,cachedInput:0.1,output:5.0,tier:"medium"},
-  "default":{input:1.5,cachedInput:0.15,output:6.0,tier:"medium"}
-});
-// 1. Uncached + context-cached input + output + thinking tokens
-let cc1=run(J+'/CalculateCost.js',{"flow.target_model":"gemini-3.6-flash","flow.promptTokenCount":"100000","flow.cachedTokenCount":"80000","flow.candidatesTokenCount":"8000","flow.thoughtsTokenCount":"2000","flow.totalTokenCount":"10","flow.model_rates_json":card});
+// Sharded KVM 10-parameter CostEngine + PrepRateLookup + CalculateCost + SSE costing
+const CE=[J+'/CostEngine.js'];
+const shardGem=JSON.stringify({provider:"google",tier:"medium",input:2.0,cachedInput:0.2,cacheWriteInput:2.0,cacheWrite1hInput:2.0,output:10.0,regionalMultiplier:1.1,regionMultipliers:{global:1.0},serviceTiers:{priority:1.8,flex:0.5},webSearchCostPerQuery:0.014,contextTiers:[{gtTokens:200000,input:4.0,cachedInput:0.4,output:15.0}]});
+const shardCl=JSON.stringify({provider:"vertex-anthropic",tier:"medium",input:1.0,cachedInput:0.1,cacheWriteInput:1.25,cacheWrite1hInput:2.0,output:5.0,regionalMultiplier:1.1,regionMultipliers:{global:1.0},contextTiers:[{gtTokens:200000,input:2.0,cachedInput:0.2,output:7.5}]});
+const shardDef=JSON.stringify({provider:"google",tier:"medium",input:1.5,cachedInput:0.15,cacheWriteInput:1.875,cacheWrite1hInput:3.0,output:6.0,regionalMultiplier:1.0});
+const shardBedrockProv=JSON.stringify({defaultRegion:"us-east-1",regionalMultiplier:1.0,regionMultipliers:{global:0.9,us:1.0,"us-east-1":1.0,eu:1.1,au:1.1}});
+const shardAzureProv=JSON.stringify({defaultRegion:"eastus",regionalMultiplier:1.0,regionMultipliers:{eastus:1.0,global:1.0,westeurope:1.1}});
+const shardGrok=JSON.stringify({provider:"xai",tier:"high",input:3.0,cachedInput:0.3,output:15.0,contextTiers:[{gteTokens:200000,input:6.0,cachedInput:0.6,output:30.0}]});
+const shardDS=JSON.stringify({provider:"deepseek",tier:"low",input:0.5,cachedInput:0.05,output:2.0,offPeak:{weekdaysOnly:true,peakUtcWindows:[[1,4],[6,10]],multiplier:0.5}});
+// 1. Uncached + context-cached input + output + thinking tokens (kvm:sharded)
+let cc1=run(J+'/CalculateCost.js',{"flow.target_provider":"google","flow.target_region":"global","flow.promptTokenCount":"100000","flow.cachedTokenCount":"80000","flow.candidatesTokenCount":"8000","flow.thoughtsTokenCount":"2000","flow.totalTokenCount":"10","flow.rate_shard_model":shardGem,"flow.rate_shard_defaults":shardDef},{},CE);
 const exp1=((20000*2.0)+(80000*0.2)+(10000*10.0))/1e6;
 assert.strictEqual(cc1["flow.tx_cost_usd"],exp1.toFixed(6));
 assert.strictEqual(cc1["flow.tx_cost_micros"],String(Math.round(exp1*1e6)));
 assert.strictEqual(cc1["flow.candidatesTokenCount"],"10000");
 assert.strictEqual(cc1["flow.totalTokenCount"],"110000");
-assert.strictEqual(cc1["flow.cost_source"],"kvm");
-// 2. Clamp cachedTokens <= promptTokens (never negative input cost)
-let cc2=run(J+'/CalculateCost.js',{"flow.model":"gemini-3.6-flash","flow.promptTokenCount":"1000","flow.cachedTokenCount":"5000","flow.candidatesTokenCount":"0","flow.model_rates_json":card});
+assert.strictEqual(cc1["flow.cost_source"],"kvm:sharded");
+// 2. Vertex single-region 1.1x uplift + authoritative trafficType reconciliation (ON_DEMAND overrides priority -> 1.0x; ON_DEMAND_FLEX -> 0.5x; PTU -> $0 + list_cost_usd)
+let ccReg=run(J+'/CalculateCost.js',{"flow.target_provider":"google","flow.target_region":"us-central1","flow.service_tier":"priority","flow.vertexTrafficType":"ON_DEMAND","flow.promptTokenCount":"100000","flow.cachedTokenCount":"80000","flow.candidatesTokenCount":"8000","flow.thoughtsTokenCount":"2000","flow.rate_shard_model":shardGem},{},CE);
+assert.strictEqual(ccReg["flow.service_tier"],"standard");
+assert.strictEqual(ccReg["flow.rate_multiplier"],"1.1");
+assert.strictEqual(ccReg["flow.tx_cost_usd"],(exp1*1.1).toFixed(6));
+let ccFlex=run(J+'/CalculateCost.js',{"flow.target_provider":"google","flow.target_region":"us-central1","flow.vertexTrafficType":"ON_DEMAND_FLEX","flow.promptTokenCount":"100000","flow.cachedTokenCount":"80000","flow.candidatesTokenCount":"8000","flow.thoughtsTokenCount":"2000","flow.rate_shard_model":shardGem},{},CE);
+assert.strictEqual(ccFlex["flow.rate_multiplier"],"0.55");
+assert.strictEqual(ccFlex["flow.tx_cost_usd"],(exp1*0.55).toFixed(6));
+let ccPtu=run(J+'/CalculateCost.js',{"flow.target_provider":"google","flow.vertexTrafficType":"PROVISIONED_THROUGHPUT","flow.promptTokenCount":"100000","flow.cachedTokenCount":"80000","flow.candidatesTokenCount":"8000","flow.thoughtsTokenCount":"2000","flow.rate_shard_model":shardGem},{},CE);
+assert.strictEqual(ccPtu["flow.billing_mode"],"ptu"); assert.strictEqual(ccPtu["flow.tx_cost_usd"],"0.000000"); assert.strictEqual(ccPtu["flow.tx_cost_micros"],"0"); assert.strictEqual(ccPtu["flow.list_cost_usd"],exp1.toFixed(6));
+// 3. Clamp cachedTokens <= promptTokens, semantic-cache hit $0, 1-micro floor, fallback default shard, missing shard
+let cc2=run(J+'/CalculateCost.js',{"flow.target_provider":"google","flow.promptTokenCount":"1000","flow.cachedTokenCount":"5000","flow.candidatesTokenCount":"0","flow.rate_shard_model":shardGem},{},CE);
 assert.strictEqual(cc2["flow.cachedTokenCount"],"1000");
 assert.strictEqual(cc2["flow.tx_cost_usd"],((1000*0.2)/1e6).toFixed(6));
-// 3. Semantic-cache hit costs exact $0 / 0 micros (no 1-micro floor)
-let cc3=run(J+'/CalculateCost.js',{"flow.model":"gemini-3.6-flash","flow.promptTokenCount":"10000","flow.candidatesTokenCount":"5000","flow.cached":"true","flow.model_rates_json":card});
-assert.strictEqual(cc3["flow.tx_cost_usd"],"0.000000");
-assert.strictEqual(cc3["flow.tx_cost_micros"],"0");
-// 4. Tiny non-zero real call floors at 1 micro-dollar; @version suffix stripped; unknown model uses default
-let cc4=run(J+'/CalculateCost.js',{"flow.target_model":"claude-haiku-5-5@20251001","flow.promptTokenCount":"1","flow.candidatesTokenCount":"0","flow.model_rates_json":card});
+let cc3=run(J+'/CalculateCost.js',{"flow.promptTokenCount":"10000","flow.candidatesTokenCount":"5000","flow.cached":"true","flow.rate_shard_model":shardGem},{},CE);
+assert.strictEqual(cc3["flow.tx_cost_usd"],"0.000000"); assert.strictEqual(cc3["flow.tx_cost_micros"],"0");
+let cc4=run(J+'/CalculateCost.js',{"flow.promptTokenCount":"1","flow.candidatesTokenCount":"0","flow.rate_shard_model":shardCl},{},CE);
 assert.strictEqual(cc4["flow.tx_cost_micros"],"1");
-let ccDef=run(J+'/CalculateCost.js',{"flow.model":"unlisted-model","flow.promptTokenCount":"1000000","flow.cachedTokenCount":"0","flow.candidatesTokenCount":"0","flow.model_rates_json":card});
-assert.strictEqual(ccDef["flow.tx_cost_usd"],"1.500000");
-// 5. Missing or malformed KVM rate card never guesses a price
-let ccMiss=run(J+'/CalculateCost.js',{"flow.model":"gemini-3.6-flash","flow.promptTokenCount":"1000"});
+let ccDef=run(J+'/CalculateCost.js',{"flow.promptTokenCount":"1000000","flow.cachedTokenCount":"0","flow.candidatesTokenCount":"0","flow.rate_shard_defaults":shardDef},{},CE);
+assert.strictEqual(ccDef["flow.tx_cost_usd"],"1.500000"); assert.strictEqual(ccDef["flow.cost_source"],"kvm:default");
+let ccMiss=run(J+'/CalculateCost.js',{"flow.rate_base_model":"unknown-m","flow.promptTokenCount":"1000"},{},CE);
 assert.ok(ccMiss["flow.cost_source"].indexOf("unavailable:")===0); assert.strictEqual(ccMiss["flow.tx_cost_usd"],undefined);
-let ccBad=run(J+'/CalculateCost.js',{"flow.model":"gemini-3.6-flash","flow.model_rates_json":"{bad json"});
-assert.ok(ccBad["flow.cost_source"].indexOf("unavailable:")===0); assert.strictEqual(ccBad["flow.tx_cost_micros"],undefined);
-// 6. FormatClaudeResponse.js maps cache_read_input_tokens + cache_creation_input_tokens into Gemini usageMetadata
-let fcCache=run(J+'/FormatClaudeResponse.js',{"flow.convert_claude_to_gemini_resp":"true","response.content":JSON.stringify({content:[{type:"text",text:"Hi"}],stop_reason:"end_turn",usage:{input_tokens:200,cache_read_input_tokens:800,cache_creation_input_tokens:50,output_tokens:50}})});
+// 4. PrepRateLookup: dated snapshots, Mistral -YYMM, Bedrock global. prefix, finops.policy CUD + region
+let pr1=run(J+'/PrepRateLookup.js',{"flow.model":"gpt-4o-2024-11-20","flow.target_provider":"ext-azure","verifyapikey.VA-VerifyAPIKey.apiproduct.finops.policy":JSON.stringify({billingMode:"payg",discountMultiplier:0.85,region:"westeurope"})});
+assert.strictEqual(pr1["flow.kvm_key_model"],"model__gpt-4o"); assert.strictEqual(pr1["flow.kvm_key_provider"],"provider__azure"); assert.strictEqual(pr1["flow.discount_multiplier"],"0.85"); assert.strictEqual(pr1["flow.target_region"],"westeurope");
+let pr2=run(J+'/PrepRateLookup.js',{"flow.model":"mistral-large-2411","flow.target_provider":"ext-mistral"});
+assert.strictEqual(pr2["flow.kvm_key_model"],"model__mistral-large-latest");
+let pr3=run(J+'/PrepRateLookup.js',{"flow.raw_model":"global.anthropic.claude-haiku-5-5-v1:0","flow.model":"global.anthropic.claude-haiku-5-5-v1:0","flow.target_provider":"openai"});
+assert.strictEqual(pr3["flow.kvm_key_model"],"model__claude-haiku-5-5"); assert.strictEqual(pr3["flow.rate_billing_provider"],"bedrock"); assert.strictEqual(pr3["flow.target_region"],"global");
+// Cross-cloud Bedrock global. 0.9x (base + >200k cliff) + Azure x-ms-region + xAI >=200k inclusive + DeepSeek weekend 0.5x
+let ccBed=run(J+'/CalculateCost.js',{"flow.rate_billing_provider":"bedrock","flow.target_region":"global","flow.promptTokenCount":"100000","flow.candidatesTokenCount":"0","flow.rate_shard_model":shardCl,"flow.rate_shard_provider":shardBedrockProv},{},CE);
+assert.strictEqual(ccBed["flow.tx_cost_usd"],"0.090000");
+let ccBedLong=run(J+'/CalculateCost.js',{"flow.rate_billing_provider":"bedrock","flow.target_region":"global","flow.promptTokenCount":"1000000","flow.candidatesTokenCount":"0","flow.rate_shard_model":shardCl,"flow.rate_shard_provider":shardBedrockProv},{},CE);
+assert.strictEqual(ccBedLong["flow.context_tier"],">200k"); assert.strictEqual(ccBedLong["flow.tx_cost_usd"],"1.800000");
+let ccAz=run(J+'/CalculateCost.js',{"flow.rate_billing_provider":"azure","flow.target_region":"eastus","response.header.x-ms-region":"West Europe","flow.promptTokenCount":"100000","flow.candidatesTokenCount":"0","flow.rate_shard_model":shardGem,"flow.rate_shard_provider":shardAzureProv},{},CE);
+assert.strictEqual(ccAz["flow.target_region"],"westeurope"); assert.strictEqual(ccAz["flow.tx_cost_usd"],"0.220000");
+let ccGrok=run(J+'/CalculateCost.js',{"flow.promptTokenCount":"200000","flow.candidatesTokenCount":"0","flow.rate_shard_model":shardGrok},{},CE);
+assert.strictEqual(ccGrok["flow.context_tier"],">=200k"); assert.strictEqual(ccGrok["flow.tx_cost_usd"],"1.200000");
+let ccDsWknd=run(J+'/CalculateCost.js',{"client.received.start.timestamp":String(Date.UTC(2026,11,12,2,0,0)),"flow.promptTokenCount":"1000000","flow.candidatesTokenCount":"0","flow.rate_shard_model":shardDS},{},CE);
+assert.strictEqual(ccDsWknd["flow.tx_cost_usd"],"0.250000");
+// 5. FormatClaudeResponse.js splits 5m/1h cache writes + maps cache_read into Gemini usageMetadata
+let fcCache=run(J+'/FormatClaudeResponse.js',{"flow.convert_claude_to_gemini_resp":"true","response.content":JSON.stringify({content:[{type:"text",text:"Hi"}],stop_reason:"end_turn",usage:{input_tokens:200,cache_read_input_tokens:800,cache_creation_input_tokens:50,cache_creation:{ephemeral_5m_input_tokens:20,ephemeral_1h_input_tokens:30},output_tokens:50}})});
 let fcJson=JSON.parse(fcCache["response.content"]);
 assert.strictEqual(fcCache["flow.promptTokenCount"],"1050"); assert.strictEqual(fcCache["flow.cachedTokenCount"],"800");
+assert.strictEqual(fcCache["flow.cacheWrite5mTokenCount"],"20"); assert.strictEqual(fcCache["flow.cacheWrite1hTokenCount"],"30");
 assert.strictEqual(fcJson.usageMetadata.promptTokenCount,1050); assert.strictEqual(fcJson.usageMetadata.cachedContentTokenCount,800);
-// 7. SSE stream costing in StreamMetrics.js (Gemini + OpenAI) and FormatClaudeStream.js (Anthropic)
-let smCost=run(J+'/StreamMetrics.js',{"flow.target_model":"gemini-3.6-flash","flow.model_rates_json":card,"response.event.current.data":JSON.stringify({candidates:[{content:{parts:[{text:"ok"}]},finishReason:"STOP"}],usageMetadata:{promptTokenCount:100000,cachedContentTokenCount:80000,candidatesTokenCount:8000,thoughtsTokenCount:2000,totalTokenCount:110000}})});
+// 6. SSE stream costing in StreamMetrics.js (Gemini + OpenAI) and FormatClaudeStream.js (Anthropic) via shared CostEngine.js
+let smCost=run(J+'/StreamMetrics.js',{"flow.target_region":"global","flow.rate_shard_model":shardGem,"response.event.current.data":JSON.stringify({candidates:[{content:{parts:[{text:"ok"}]},finishReason:"STOP"}],usageMetadata:{promptTokenCount:100000,cachedContentTokenCount:80000,candidatesTokenCount:8000,thoughtsTokenCount:2000,totalTokenCount:110000}})},{},CE);
 assert.strictEqual(smCost["flow.cachedTokenCount"],"80000"); assert.strictEqual(smCost["flow.tx_cost_usd"],exp1.toFixed(6));
-let oaiStreamCost=run(J+'/StreamMetrics.js',{"flow.model":"gemini-3.6-flash","flow.model_rates_json":card,"response.event.current.data":JSON.stringify({usage:{prompt_tokens:100000,prompt_tokens_details:{cached_tokens:80000},completion_tokens:10000,total_tokens:110000}})});
+let oaiStreamCost=run(J+'/StreamMetrics.js',{"flow.target_region":"global","flow.rate_shard_model":shardGem,"response.event.current.data":JSON.stringify({usage:{prompt_tokens:100000,prompt_tokens_details:{cached_tokens:80000},completion_tokens:10000,total_tokens:110000}})},{},CE);
 assert.strictEqual(oaiStreamCost["flow.cachedTokenCount"],"80000"); assert.strictEqual(oaiStreamCost["flow.tx_cost_usd"],exp1.toFixed(6));
-let clStream={"flow.convert_claude_to_gemini_resp":"true","flow.target_model":"claude-haiku-5-5@20251001","flow.model_rates_json":card};
-clStream=run(J+'/FormatClaudeStream.js',Object.assign(clStream,{"response.event.current.data":JSON.stringify({type:"message_start",message:{model:"claude-haiku-5-5",usage:{input_tokens:20000,cache_read_input_tokens:80000,cache_creation_input_tokens:0}}})}));
-clStream=run(J+'/FormatClaudeStream.js',Object.assign(clStream,{"response.event.current.data":JSON.stringify({type:"message_delta",delta:{stop_reason:"end_turn"},usage:{output_tokens:10000}})}));
+let clStream={"flow.convert_claude_to_gemini_resp":"true","flow.target_region":"global","flow.rate_shard_model":shardCl};
+clStream=run(J+'/FormatClaudeStream.js',Object.assign(clStream,{"response.event.current.data":JSON.stringify({type:"message_start",message:{model:"claude-haiku-5-5",usage:{input_tokens:20000,cache_read_input_tokens:80000,cache_creation_input_tokens:0}}})}),{},CE);
+clStream=run(J+'/FormatClaudeStream.js',Object.assign(clStream,{"response.event.current.data":JSON.stringify({type:"message_delta",delta:{stop_reason:"end_turn"},usage:{output_tokens:10000}})}),{},CE);
 const expClaude=((20000*1.0)+(80000*0.1)+(10000*5.0))/1e6;
 assert.strictEqual(clStream["flow.cachedTokenCount"],"80000"); assert.strictEqual(clStream["flow.tx_cost_usd"],expClaude.toFixed(6));
 assert.strictEqual(JSON.parse(clStream["response.event.current.data"]).usageMetadata.cachedContentTokenCount,80000);
@@ -798,6 +831,56 @@ class ValidatorBestPractices(Base):
         self.assertIn("HTTP status code", r.stdout)
         self.assertIn("positive integer interval", r.stdout)
         self.assertIn("<ErrorEvent> is only valid inside <EventFlow><Response>", r.stdout)
+
+    def test_sharded_rate_card_compiler_and_product_limits(self):
+        # 1. compile_rate_card.py compiles canonical rate_card.json into pre-flattened <2KB shards
+        ai_dir = self.p("ai_shards")
+        py(AI, "--out", ai_dir, "--project", "p", "--cost", "--claude", "--auto-route", "--fallback-model", "gemini-3.6-flash")
+        self.validate(ai_dir)
+        shards_out = self.p("compiled_shards.json")
+        compiler = os.path.join(ROOT, "skills/apigee-ai-gateway/scripts/compile_rate_card.py")
+        py(compiler, "--input", os.path.join(ai_dir, "rate_card.json"), "--output", shards_out)
+        shards = json.load(open(shards_out))
+        self.assertIn("rate__defaults", shards)
+        self.assertIn("provider__google", shards)
+        self.assertIn("model__gemini-3.6-flash", shards)
+        # Pre-flattened model shard carries regionalMultiplier & no explicit cacheWrite markup on Gemini
+        gem_shard = json.loads(shards["model__gemini-3.6-flash"])
+        self.assertEqual(gem_shard["regionalMultiplier"], 1.1)
+        self.assertEqual(gem_shard["cacheWriteInput"], gem_shard["input"])
+        # ProxyEndpoint loads JS-PrepRateLookup + KVM-GetModelRates in PostFlow/Request (and refreshes on fallback)
+        proxy_xml = open(os.path.join(ai_dir, "apiproxy/proxies/default.xml")).read()
+        self.assertIn("<Name>JS-PrepRateLookup</Name>", proxy_xml)
+        self.assertIn("flow.fallback_used = \"true\"", proxy_xml)
+
+        # 2. Validator enforces Apigee X's 18-attribute API product limit
+        too_many_attrs = self.p("too_many_attrs.json")
+        with open(too_many_attrs, "w") as fh:
+            json.dump({
+                "name": "too-many",
+                "environments": ["dev"],
+                "attributes": [{"name": f"attr.{i}", "value": "v"} for i in range(19)],
+                "operationGroup": {"operationConfigs": [{
+                    "apiSource": "items-v1",
+                    "operations": [{"resource": "/items", "methods": ["GET"]}],
+                }]},
+            }, fh)
+        r_attr = py(VALIDATE, too_many_attrs, ok=False)
+        self.assertIn("hard limit of 18 attributes", r_attr.stdout)
+
+        # 3. Validator warns if KVM-GetModelRates is placed in PreFlow/Request when /auto exists
+        pf_dir = self.p("preflow_kvm")
+        py(AI, "--out", pf_dir, "--project", "p", "--cost", "--auto-route")
+        pf_xml_path = os.path.join(pf_dir, "apiproxy/proxies/default.xml")
+        pf_txt = open(pf_xml_path).read()
+        with open(pf_xml_path, "w") as fh:
+            fh.write(pf_txt.replace(
+                "    </Request>\n    <Response/>",
+                "      <Step>\n        <Name>KVM-GetModelRates</Name>\n      </Step>\n    </Request>\n    <Response/>",
+                1,
+            ))
+        r_pf = py(VALIDATE, pf_dir, "--strict", ok=False)
+        self.assertIn("PreFlow/Request before /auto or /v1/embeddings resolves the final model", r_pf.stdout)
 
 
 class SecurityHardening(Base):

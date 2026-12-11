@@ -23,9 +23,10 @@ Options:
   --openai                      add OpenAI / Chat Completions buffered + SSE targets (/v1/chat/completions,
                                 /openai/deployments/{model}/chat/completions, and GET /v1/models discovery)
   --analytics                   add 8-collector DataCapture policies (DC-ModelAnalytics + DC-FaultAnalytics)
-  --cost                        add KVM rate-card lookup (KVM-GetModelRates) + JS-CalculateCost (input,
-                                context-cached input, output & thinking tokens) + SSE stream costing + rate_card.json
-  --rate-card-kvm MAP:KEY       environment KVM map:key for --cost (default ai-gateway-config:rate-card)
+  --cost                        add pre-flattened sharded KVM pricing (JS-PrepRateLookup + KVM-GetModelRates in
+                                PostFlow/Request + shared jsc://CostEngine.js across buffered & SSE + dynamic regional
+                                Vertex routing + rate_card.json & compiled rate_shards.json)
+  --rate-card-kvm MAP           environment KVM map for sharded --cost (default ai-gateway-config; MAP:KEY also accepted)
   --budget                      add per-developer/app dollar spend caps (QC-EnforceBudgetLimit + RF-BudgetExceeded
                                 + QC-DeductBudget + JS-BudgetStatus soft-warning headers; implies --cost)
   --fallback-model NAME         add automatic 429/5xx TargetEndpoint FaultRule fallback via ServiceCallout
@@ -72,6 +73,7 @@ Also writes api_product.json with matching operationGroup + llmOperationGroup (a
 import argparse
 import json
 import os
+import sys
 import textwrap
 
 H = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
@@ -100,7 +102,7 @@ def main():
     a.add_argument("--openai", action="store_true")
     a.add_argument("--analytics", action="store_true")
     a.add_argument("--cost", action="store_true")
-    a.add_argument("--rate-card-kvm", default="ai-gateway-config:rate-card")
+    a.add_argument("--rate-card-kvm", default="ai-gateway-config")
     a.add_argument("--budget", action="store_true")
     a.add_argument("--fallback-model")
     a.add_argument("--external-providers", default="",
@@ -135,8 +137,7 @@ def main():
         o.cost = True
     if o.responses:
         o.openai = True
-    if o.cost and ":" not in o.rate_card_kvm:
-        a.error("--rate-card-kvm expects MAP:KEY (e.g. ai-gateway-config:rate-card)")
+    kvm_map = o.rate_card_kvm.split(":", 1)[0]
     valid_ext = ("openai", "anthropic-1p", "mistral", "deepseek", "azure")
     ext_providers = [p.strip().lower() for p in (o.external_providers or "").split(",") if p.strip()]
     bad_ext = [p for p in ext_providers if p not in valid_ext]
@@ -252,6 +253,8 @@ def main():
   <APIKey ref="flow.apiKey"/>
 </VerifyAPIKey>"""
     P["AM-RemoveAuthorization"] = """<AssignMessage continueOnError="false" enabled="true" name="AM-RemoveAuthorization">
+  <!-- Strip client auth & gateway-internal routing headers; preserve upstream provider headers
+       (e.g. X-Vertex-AI-LLM-Request-Type, X-Vertex-AI-LLM-Shared-Request-Type, anthropic-beta). -->
   <Remove>
     <Headers>
       <Header name="Authorization"/>
@@ -259,15 +262,20 @@ def main():
       <Header name="x-api-key"/>
       <Header name="x-apikey"/>
       <Header name="x-goog-api-key"/>
+      <Header name="x-gateway-region"/>
+      <Header name="x-vertex-region"/>
+      <Header name="x-gateway-service-tier"/>
     </Headers>
   </Remove>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
   <AssignTo createNew="false" transport="http" type="request"/>
 </AssignMessage>"""
-    P["AM-InitCacheStatus"] = """<AssignMessage continueOnError="false" enabled="true" name="AM-InitCacheStatus">
+    P["AM-InitCacheStatus"] = f"""<AssignMessage continueOnError="false" enabled="true" name="AM-InitCacheStatus">
   <AssignVariable><Name>flow.cached</Name><Value>false</Value></AssignVariable>
   <AssignVariable><Name>flow.cacheStatus</Name><Value>DISABLED</Value></AssignVariable>
   <AssignVariable><Name>flow.target_provider</Name><Value>google</Value></AssignVariable>
+  <AssignVariable><Name>flow.vertex_location</Name><Value>{o.model_location}</Value></AssignVariable>
+  <AssignVariable><Name>flow.vertex_host</Name><Value>{vertex_host}</Value></AssignVariable>
   <AssignVariable>
     <Name>flow.userEmail</Name>
     <Ref>verifyapikey.VA-VerifyAPIKey.developer.email</Ref>
@@ -345,20 +353,38 @@ def main():
         pre.append(("QC-EnforceBudgetLimit", NOT_PUBLIC))
         pre.append(("RF-BudgetExceeded",
                     f"{NOT_PUBLIC} and ratelimit.QC-EnforceBudgetLimit.failed = true and ratelimit.QC-EnforceBudgetLimit.exceed.count > 0"))
+    post_req = []
     if o.cost:
-        kvm_map, kvm_key = o.rate_card_kvm.split(":", 1)
+        P["JS-PrepRateLookup"] = f"""<Javascript continueOnError="true" enabled="true" timeLimit="200" name="JS-PrepRateLookup">
+  <Properties>
+    <Property name="defaultRegion">{o.model_location}</Property>
+  </Properties>
+  <ResourceURL>jsc://PrepRateLookup.js</ResourceURL>
+</Javascript>"""
         P["KVM-GetModelRates"] = f"""<KeyValueMapOperations continueOnError="true" enabled="true" name="KVM-GetModelRates" mapIdentifier="{kvm_map}">
-  <!-- Single source of truth for per-model USD / 1M token pricing (input, cachedInput, output).
-       Loaded in PreFlow so both buffered PostFlow (JS-CalculateCost) and SSE <EventFlow> JS can read it. -->
+  <!-- Pre-flattened O(1) sharded KVM pricing lookup (L1-cached in memory for 300s).
+       Runs in ProxyEndpoint PostFlow Request (after /auto, canary, & embeddings resolve final model/region)
+       so both buffered PostFlow and SSE <EventFlow> have shards in memory without using an EventFlow slot. -->
   <Scope>environment</Scope>
   <ExpiryTimeInSecs>300</ExpiryTimeInSecs>
-  <Get assignTo="flow.model_rates_json">
+  <Get assignTo="flow.rate_shard_model">
     <Key>
-      <Parameter>{kvm_key}</Parameter>
+      <Parameter ref="flow.kvm_key_model"/>
+    </Key>
+  </Get>
+  <Get assignTo="flow.rate_shard_provider">
+    <Key>
+      <Parameter ref="flow.kvm_key_provider"/>
+    </Key>
+  </Get>
+  <Get assignTo="flow.rate_shard_defaults">
+    <Key>
+      <Parameter>rate__defaults</Parameter>
     </Key>
   </Get>
 </KeyValueMapOperations>"""
-        pre.append(("KVM-GetModelRates", NOT_PUBLIC))
+        rate_cond = 'request.verb = "POST" and !(proxy.pathsuffix JavaRegex "^.*(:countTokens|/count_tokens)$")'
+        post_req += [("JS-PrepRateLookup", rate_cond), ("KVM-GetModelRates", rate_cond)]
 
     if ext_providers:
         ext_gets = []
@@ -639,6 +665,7 @@ def main():
   <JSONPayload>
     <!-- never name a variable "model" here: it would overwrite flow.model mid-flow -->
     <Variable name="responseModelVersion"><JSONPath>$.modelVersion</JSONPath></Variable>
+    <Variable name="vertexTrafficType"><JSONPath>$.usageMetadata.trafficType</JSONPath></Variable>
     <Variable name="promptTokenCount"><JSONPath>$.usageMetadata.promptTokenCount</JSONPath></Variable>
     <Variable name="cachedTokenCount"><JSONPath>$.usageMetadata.cachedContentTokenCount</JSONPath></Variable>
     <Variable name="candidatesTokenCount"><JSONPath>$.usageMetadata.candidatesTokenCount</JSONPath></Variable>
@@ -655,9 +682,16 @@ def main():
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
   <JSONPayload>
     <Variable name="responseModelVersion"><JSONPath>$.model</JSONPath></Variable>
+    <Variable name="respServiceTier"><JSONPath>$.service_tier</JSONPath></Variable>
     <Variable name="promptTokenCount"><JSONPath>$.usage.prompt_tokens</JSONPath></Variable>
     <Variable name="cachedTokenCount"><JSONPath>$.usage.prompt_tokens_details.cached_tokens</JSONPath></Variable>
+    <Variable name="deepseekCacheHitTokens"><JSONPath>$.usage.prompt_cache_hit_tokens</JSONPath></Variable>
+    <Variable name="audioInputTokenCount"><JSONPath>$.usage.prompt_tokens_details.audio_tokens</JSONPath></Variable>
+    <Variable name="imageInputTokenCount"><JSONPath>$.usage.prompt_tokens_details.image_tokens</JSONPath></Variable>
     <Variable name="candidatesTokenCount"><JSONPath>$.usage.completion_tokens</JSONPath></Variable>
+    <Variable name="thoughtsTokenCount"><JSONPath>$.usage.completion_tokens_details.reasoning_tokens</JSONPath></Variable>
+    <Variable name="audioOutputTokenCount"><JSONPath>$.usage.completion_tokens_details.audio_tokens</JSONPath></Variable>
+    <Variable name="imageOutputTokenCount"><JSONPath>$.usage.completion_tokens_details.image_tokens</JSONPath></Variable>
     <Variable name="totalTokenCount"><JSONPath>$.usage.total_tokens</JSONPath></Variable>
     <Variable name="responseText"><JSONPath>$.choices[0].message.content</JSONPath></Variable>
   </JSONPayload>
@@ -666,7 +700,12 @@ def main():
 </ExtractVariables>"""
         post.append(("EV-OpenAIResponse", f'{buffered_200} and (flow.target_provider = "openai" or flow.target_provider StartsWith "ext-")'))
     if o.cost:
+        if o.fallback_model:
+            fb_rate_cond = f'{buffered_200} and flow.fallback_used = "true"'
+            post.append(("JS-PrepRateLookup", fb_rate_cond))
+            post.append(("KVM-GetModelRates", fb_rate_cond))
         P["JS-CalculateCost"] = """<Javascript continueOnError="true" enabled="true" timeLimit="200" name="JS-CalculateCost">
+  <IncludeURL>jsc://CostEngine.js</IncludeURL>
   <ResourceURL>jsc://CalculateCost.js</ResourceURL>
 </Javascript>"""
         post.append(("JS-CalculateCost", buffered_200))
@@ -755,6 +794,10 @@ def main():
   <Variables>
     <Variable name="ai.model" ref="flow.model">unknown</Variable>
     <Variable name="ai.provider" ref="flow.target_provider">unknown</Variable>
+    <Variable name="ai.region" ref="flow.target_region">global</Variable>
+    <Variable name="ai.service_tier" ref="flow.service_tier">standard</Variable>
+    <Variable name="ai.billing_mode" ref="flow.billing_mode">payg</Variable>
+    <Variable name="ai.context_tier" ref="flow.context_tier">standard</Variable>
     <Variable name="ai.client_format" ref="flow.client_format">gemini</Variable>
     <Variable name="ai.streaming" ref="flow.is_streaming">false</Variable>
     <Variable name="ai.cache_status" ref="flow.cacheStatus">DISABLED</Variable>
@@ -770,7 +813,15 @@ def main():
         post.append(("TC-AIGatewayTrace", None))
     extra_hdrs = ""
     if o.cost:
-        extra_hdrs += '\n      <Header name="x-gateway-cost-usd">{flow.tx_cost_usd}</Header>'
+        extra_hdrs += (
+            '\n      <Header name="x-gateway-cost-usd">{flow.tx_cost_usd}</Header>'
+            '\n      <Header name="x-gateway-cost-source">{flow.cost_source}</Header>'
+            '\n      <Header name="x-gateway-region">{flow.target_region}</Header>'
+            '\n      <Header name="x-gateway-rate-multiplier">{flow.rate_multiplier}</Header>'
+            '\n      <Header name="x-gateway-context-tier">{flow.context_tier}</Header>'
+            '\n      <Header name="x-gateway-service-tier">{flow.service_tier}</Header>'
+            '\n      <Header name="x-gateway-billing-mode">{flow.billing_mode}</Header>'
+        )
     if o.budget:
         extra_hdrs += (
             '\n      <Header name="x-gateway-budget-used-usd">{flow.budget_used_usd}</Header>'
@@ -808,7 +859,7 @@ def main():
     P["ML-CloudLogging"] = """<MessageLogging continueOnError="true" enabled="true" name="ML-CloudLogging">
   <CloudLogging>
     <LogName>projects/{organization.name}/logs/apigee</LogName>
-    <Message contentType="application/json">{"proxy":"{apiproxy.name}","user":"{flow.userEmail}","model":"{flow.model}","provider":"{flow.target_provider}","clientFormat":"{flow.client_format}","streaming":"{flow.is_streaming}","streamState":"{response.event.stream.state}","streamBytes":"{response.event.stream.content.length}","streamEvents":"{response.event.processed.count}","streamKeepalives":"{response.event.stream.keepalive.count}","llmResponseSource":"{llmresponse.source}","app":"{developer.app.name}","cached":"{flow.cached}","promptTokens":"{flow.promptTokenCount}","cachedTokens":"{flow.cachedTokenCount}","completionTokens":"{flow.candidatesTokenCount}","totalTokens":"{flow.totalTokenCount}","costUsd":"{flow.tx_cost_usd}","routerCategory":"{flow.router_category}","canaryBucket":"{flow.canary_bucket}","fallback":"{flow.fallback_used}","fallbackReason":"{flow.fallback_reason}","status":"{response.status.code}","fault":"{fault.name}","clientReceivedStart":"{client.received.start.timestamp}","targetSentStart":"{target.sent.start.timestamp}","targetReceivedStart":"{target.received.start.timestamp}","targetReceivedEnd":"{target.received.end.timestamp}","clientSentEnd":"{client.sent.end.timestamp}","messageId":"{messageid}"}</Message>
+    <Message contentType="application/json">{"proxy":"{apiproxy.name}","user":"{flow.userEmail}","model":"{flow.model}","provider":"{flow.target_provider}","region":"{flow.target_region}","serviceTier":"{flow.service_tier}","billingMode":"{flow.billing_mode}","contextTier":"{flow.context_tier}","rateMultiplier":"{flow.rate_multiplier}","clientFormat":"{flow.client_format}","streaming":"{flow.is_streaming}","streamState":"{response.event.stream.state}","streamBytes":"{response.event.stream.content.length}","streamEvents":"{response.event.processed.count}","streamKeepalives":"{response.event.stream.keepalive.count}","llmResponseSource":"{llmresponse.source}","app":"{developer.app.name}","cached":"{flow.cached}","promptTokens":"{flow.promptTokenCount}","cachedTokens":"{flow.cachedTokenCount}","completionTokens":"{flow.candidatesTokenCount}","totalTokens":"{flow.totalTokenCount}","costUsd":"{flow.tx_cost_usd}","listCostUsd":"{flow.list_cost_usd}","costSource":"{flow.cost_source}","routerCategory":"{flow.router_category}","canaryBucket":"{flow.canary_bucket}","fallback":"{flow.fallback_used}","fallbackReason":"{flow.fallback_reason}","status":"{response.status.code}","fault":"{fault.name}","clientReceivedStart":"{client.received.start.timestamp}","targetSentStart":"{target.sent.start.timestamp}","targetReceivedStart":"{target.received.start.timestamp}","targetReceivedEnd":"{target.received.end.timestamp}","clientSentEnd":"{client.sent.end.timestamp}","messageId":"{messageid}"}</Message>
     <ResourceType>api</ResourceType>
   </CloudLogging>
 </MessageLogging>"""
@@ -897,13 +948,14 @@ def main():
 
     # Targets: ALWAYS separate SSE and non-SSE TargetEndpoints (mixing causes empty response.content).
     # Each entry: target_name -> (pre_req, pre_resp, event_flow, is_stream, base_url, google_auth, fault_xml)
+    cost_inc = "  <IncludeURL>jsc://CostEngine.js</IncludeURL>\n" if o.cost else ""
     targets = {}
     P["AM-RouteGeminiTarget"] = f"""<AssignMessage continueOnError="false" enabled="true" name="AM-RouteGeminiTarget">
   <AssignVariable><Name>target.copy.pathsuffix</Name><Value>false</Value></AssignVariable>
   <AssignVariable><Name>target.copy.queryparams</Name><Value>false</Value></AssignVariable>
   <AssignVariable>
     <Name>target.url</Name>
-    <Template>https://{vertex_host}/v1/projects/{o.project}/locations/{o.model_location}/publishers/google/models/{{flow.model}}:generateContent</Template>
+    <Template>https://{{flow.vertex_host}}/v1/projects/{o.project}/locations/{{flow.vertex_location}}/publishers/google/models/{{flow.model}}:generateContent</Template>
   </AssignVariable>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
 </AssignMessage>"""
@@ -917,12 +969,12 @@ def main():
   <AssignVariable><Name>target.copy.queryparams</Name><Value>false</Value></AssignVariable>
   <AssignVariable>
     <Name>target.url</Name>
-    <Template>https://{vertex_host}/v1/projects/{o.project}/locations/{o.model_location}/publishers/google/models/{{flow.model}}:streamGenerateContent?alt=sse</Template>
+    <Template>https://{{flow.vertex_host}}/v1/projects/{o.project}/locations/{{flow.vertex_location}}/publishers/google/models/{{flow.model}}:streamGenerateContent?alt=sse</Template>
   </AssignVariable>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
 </AssignMessage>"""
-        P["JS-StreamMetrics"] = """<Javascript continueOnError="true" enabled="true" timeLimit="200" name="JS-StreamMetrics">
-  <ResourceURL>jsc://StreamMetrics.js</ResourceURL>
+        P["JS-StreamMetrics"] = f"""<Javascript continueOnError="true" enabled="true" timeLimit="200" name="JS-StreamMetrics">
+{cost_inc}  <ResourceURL>jsc://StreamMetrics.js</ResourceURL>
 </Javascript>"""
         targets["gemini-vertex-stream-target"] = (
             [("AM-RouteGeminiStreamTarget", None)],
@@ -946,7 +998,7 @@ def main():
   <AssignVariable><Name>target.copy.queryparams</Name><Value>false</Value></AssignVariable>
   <AssignVariable>
     <Name>target.url</Name>
-    <Template>https://{vertex_host}/v1beta1/projects/{o.project}/locations/{o.model_location}/endpoints/openapi/chat/completions</Template>
+    <Template>https://{{flow.vertex_host}}/v1beta1/projects/{o.project}/locations/{{flow.vertex_location}}/endpoints/openapi/chat/completions</Template>
   </AssignVariable>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
 </AssignMessage>"""
@@ -965,7 +1017,7 @@ def main():
   <AssignVariable><Name>target.copy.queryparams</Name><Value>false</Value></AssignVariable>
   <AssignVariable>
     <Name>target.url</Name>
-    <Template>https://{vertex_host}/v1beta1/projects/{o.project}/locations/{o.model_location}/endpoints/openapi/chat/completions</Template>
+    <Template>https://{{flow.vertex_host}}/v1beta1/projects/{o.project}/locations/{{flow.vertex_location}}/endpoints/openapi/chat/completions</Template>
   </AssignVariable>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
 </AssignMessage>"""
@@ -989,7 +1041,7 @@ def main():
   <AssignVariable><Name>target.copy.queryparams</Name><Value>false</Value></AssignVariable>
   <AssignVariable>
     <Name>target.url</Name>
-    <Template>https://aiplatform.googleapis.com/v1/projects/{o.project}/locations/global/publishers/anthropic/models/{{flow.target_model}}:{{flow.claude_action}}</Template>
+    <Template>https://{{flow.vertex_host}}/v1/projects/{o.project}/locations/{{flow.vertex_location}}/publishers/anthropic/models/{{flow.target_model}}:{{flow.claude_action}}</Template>
   </AssignVariable>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
 </AssignMessage>"""
@@ -1012,12 +1064,12 @@ def main():
   <AssignVariable><Name>target.copy.queryparams</Name><Value>false</Value></AssignVariable>
   <AssignVariable>
     <Name>target.url</Name>
-    <Template>https://aiplatform.googleapis.com/v1/projects/{o.project}/locations/global/publishers/anthropic/models/{{flow.target_model}}:streamRawPredict</Template>
+    <Template>https://{{flow.vertex_host}}/v1/projects/{o.project}/locations/{{flow.vertex_location}}/publishers/anthropic/models/{{flow.target_model}}:streamRawPredict</Template>
   </AssignVariable>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
 </AssignMessage>"""
-            P["JS-FormatClaudeStream"] = """<Javascript continueOnError="true" enabled="true" timeLimit="200" name="JS-FormatClaudeStream">
-  <ResourceURL>jsc://FormatClaudeStream.js</ResourceURL>
+            P["JS-FormatClaudeStream"] = f"""<Javascript continueOnError="true" enabled="true" timeLimit="200" name="JS-FormatClaudeStream">
+{cost_inc}  <ResourceURL>jsc://FormatClaudeStream.js</ResourceURL>
 </Javascript>"""
             targets["claude-vertex-stream-target"] = (
                 [("JS-ClaudeRequestPrep", None), ("AM-RouteClaudeStreamTarget", None)],
@@ -1041,7 +1093,7 @@ def main():
   <AssignVariable><Name>target.copy.queryparams</Name><Value>false</Value></AssignVariable>
   <AssignVariable>
     <Name>target.url</Name>
-    <Template>https://{vertex_host}/v1/projects/{o.project}/locations/{o.model_location}/publishers/google/models/{{flow.embedding_model}}:predict</Template>
+    <Template>https://{{flow.vertex_host}}/v1/projects/{o.project}/locations/{{flow.vertex_location}}/publishers/google/models/{{flow.embedding_model}}:predict</Template>
   </AssignVariable>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
 </AssignMessage>"""
@@ -1151,6 +1203,8 @@ def main():
         open(os.path.join(root, "policies", n + ".xml"), "w").write(H + x + "\n")
     js_files = {"ExtractPrompt.js": JS}
     if o.cost:
+        js_files["CostEngine.js"] = JS_COST_ENGINE
+        js_files["PrepRateLookup.js"] = JS_PREP_RATE_LOOKUP
         js_files["CalculateCost.js"] = JS_CALCULATE_COST
     if o.budget:
         js_files["BudgetStatus.js"] = JS_BUDGET_STATUS
@@ -1266,6 +1320,7 @@ def main():
   </DefaultFaultRule>
 """
 
+    post_req_xml = f"    <Request>\n{steps(post_req)}\n    </Request>" if post_req else "    <Request/>"
     proxy = f"""{H}<ProxyEndpoint name="default">
   <PreFlow name="PreFlow">
     <Request>
@@ -1277,7 +1332,7 @@ def main():
 {chr(10).join(flows)}
   </Flows>
   <PostFlow name="PostFlow">
-    <Request/>
+{post_req_xml}
     <Response>
 {steps(post)}
     </Response>
@@ -1386,6 +1441,17 @@ def main():
                 mval = o.default_model
             auto_attrs.append({"name": f"routing.model.{cat}", "value": mval})
 
+    if o.cost:
+        # Consolidate FinOps/regional knobs into one JSON attribute to stay under Apigee X's 18-attribute API Product limit.
+        auto_attrs.append({
+            "name": "finops.policy",
+            "value": json.dumps({
+                "billingMode": "payg",
+                "discountMultiplier": 1.0,
+                "region": o.model_location,
+                "allowRegionOverride": True,
+            }, separators=(",", ":")),
+        })
     if o.budget:
         auto_attrs += [
             {"name": "developer.budget.limit", "value": "100000000"},
@@ -1466,16 +1532,94 @@ def main():
         }
     open(os.path.join(o.out, "api_product.json"), "w").write(json.dumps(product, indent=2) + "\n")
     if o.cost:
-        rate_card = {
-            "_comment": "USD per 1M tokens. Uncached input = prompt - cached; thinking tokens billed at output rate. Seed into environment KVM via apigee_ctl.py kvm-put.",
-            o.default_model: {"input": 0.50, "cachedInput": 0.05, "output": 3.00},
-            "default": {"input": 1.00, "cachedInput": 0.10, "output": 5.00},
+        rate_models = {
+            o.default_model: {
+                "provider": "google",
+                "tier": "medium",
+                "input": 0.50,
+                "cachedInput": 0.05,
+                "output": 3.00,
+                "webSearchCostPerQuery": 0.014,
+            },
         }
         if o.claude:
-            rate_card[o.claude_model.split("@")[0]] = {"input": 1.00, "cachedInput": 0.10, "output": 5.00}
-        if o.auto_route and o.router_model not in rate_card:
-            rate_card[o.router_model] = {"input": 0.10, "cachedInput": 0.01, "output": 0.40}
+            rate_models[o.claude_model.split("@")[0]] = {
+                "provider": "vertex-anthropic",
+                "tier": "medium",
+                "input": 1.00,
+                "cachedInput": 0.10,
+                "cacheWriteInput": 1.25,
+                "cacheWrite1hInput": 2.00,
+                "output": 5.00,
+                "webSearchCostPerQuery": 0.01,
+                "contextTiers": [{"gtTokens": 200000, "input": 2.00, "cachedInput": 0.20, "output": 7.50}],
+            }
+        if o.auto_route and o.router_model not in rate_models:
+            rate_models[o.router_model] = {
+                "provider": "google",
+                "tier": "low",
+                "input": 0.10,
+                "cachedInput": 0.01,
+                "output": 0.40,
+            }
+        if o.embeddings and o.embedding_model not in rate_models:
+            rate_models[o.embedding_model] = {
+                "provider": "google",
+                "tier": "low",
+                "input": 0.025,
+                "output": 0.0,
+            }
+        rate_card = {
+            "_comment": "Canonical LLM pricing catalog (USD / 1M tokens). Compile & sync sharded KVM entries via compile_rate_card.py --sync.",
+            "defaults": {
+                "cacheWrite5mMultiplier": 1.25,
+                "cacheWrite1hMultiplier": 2.0,
+                "serviceTiers": {"standard": 1.0, "priority": 1.8, "flex": 0.5, "batch": 0.5},
+                "defaultModel": {"tier": "medium", "input": 1.00, "cachedInput": 0.10, "output": 5.00},
+            },
+            "providers": {
+                "google": {
+                    "defaultRegion": "global",
+                    "regionalMultiplier": 1.1,
+                    "regionMultipliers": {"global": 1.0},
+                    "serviceTiers": {"standard": 1.0, "priority": 1.8, "flex": 0.5, "batch": 0.5},
+                },
+                "vertex-anthropic": {
+                    "defaultRegion": "global",
+                    "regionalMultiplier": 1.1,
+                    "regionMultipliers": {"global": 1.0},
+                    "serviceTiers": {"standard": 1.0, "batch": 0.5},
+                },
+                "openai": {
+                    "defaultRegion": "global",
+                    "regionalMultiplier": 1.0,
+                    "serviceTiers": {"standard": 1.0, "priority": 2.0, "fast": 2.0, "flex": 0.5, "batch": 0.5},
+                },
+                "azure": {
+                    "defaultRegion": "eastus",
+                    "regionalMultiplier": 1.0,
+                    "regionMultipliers": {"eastus": 1.0, "global": 1.0, "westeurope": 1.1, "swedencentral": 1.1},
+                },
+                "bedrock": {
+                    "defaultRegion": "us-east-1",
+                    "regionalMultiplier": 1.0,
+                    "regionMultipliers": {"global": 0.9, "us": 1.0, "us-east-1": 1.0, "eu": 1.1, "apac": 1.1, "au": 1.1},
+                },
+                "deepseek": {
+                    "defaultRegion": "global",
+                    "regionalMultiplier": 1.0,
+                    "offPeak": {"weekdaysOnly": True, "peakUtcWindows": [[1, 4], [6, 10]], "multiplier": 0.5},
+                },
+            },
+            "models": rate_models,
+        }
         open(os.path.join(o.out, "rate_card.json"), "w").write(json.dumps(rate_card, indent=2) + "\n")
+        scripts_dir = os.path.dirname(os.path.abspath(__file__))
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from compile_rate_card import compile_shards
+        rate_shards = compile_shards(rate_card)
+        open(os.path.join(o.out, "rate_shards.json"), "w").write(json.dumps(rate_shards, indent=2, sort_keys=True) + "\n")
     print(f"Scaffolded {o.out} ({len(P)} policies, targets: {', '.join(targets)})")
     print("Next: validate_bundle.py, then deploy_bundle.sh --sa <runtime SA with aiplatform.user"
           + (", modelarmor.user" if o.armor_region else "") + ">, then create the API product + app.")
@@ -1488,8 +1632,34 @@ JS = textwrap.dedent("""\
     // flow.quota_model is the model id LLMTokenQuota keys on (without @YYYYMMDD suffix); never mutate mid-flow.
     var model = context.getVariable("flow.model") || "";
     var suffix = String(context.getVariable("proxy.pathsuffix") || "");
-    var isStreaming = /:(streamGenerateContent|streamRawPredict)$/i.test(suffix);
+    var isCountTokens = /(:countTokens|\/count_tokens)$/i.test(suffix);
+    var isStreaming = !isCountTokens && /:(streamGenerateContent|streamRawPredict)$/i.test(suffix);
     var body = context.getVariable("request.content") || "";
+
+    // Extract requested region (header or /locations/{region}/ path) and service tier / Vertex consumption headers.
+    var hdrReg = String(context.getVariable("request.header.x-gateway-region")
+      || context.getVariable("request.header.x-vertex-region") || "").trim().toLowerCase();
+    if (!hdrReg) {
+      var locM = suffix.match(/\/locations\/([a-z0-9-]+)\//i);
+      if (locM && locM[1]) { hdrReg = locM[1].toLowerCase(); }
+    }
+    if (hdrReg && /^[a-z0-9-]+$/.test(hdrReg)) { context.setVariable("flow.requested_region", hdrReg); }
+
+    var vtxReqType = String(context.getVariable("request.header.X-Vertex-AI-LLM-Request-Type")
+      || context.getVariable("request.header.x-vertex-ai-llm-request-type") || "").trim().toLowerCase();
+    if (vtxReqType === "dedicated" || vtxReqType === "shared") {
+      context.setVariable("flow.vertex_request_type", vtxReqType);
+    }
+    var vtxSharedTier = String(context.getVariable("request.header.X-Vertex-AI-LLM-Shared-Request-Type")
+      || context.getVariable("request.header.x-vertex-ai-llm-shared-request-type") || "").trim().toLowerCase();
+    var reqSvcTier = vtxSharedTier
+      || String(context.getVariable("request.header.x-gateway-service-tier") || "").trim().toLowerCase();
+
+    var betaHdr = String(context.getVariable("request.header.anthropic-beta") || "").toLowerCase();
+    var reqCacheTtl = (betaHdr.indexOf("extended-cache-ttl") !== -1) ? "1h" : "5m";
+    if (body && body.indexOf('"ttl"') !== -1 && /"ttl"\s*:\s*"1h"/i.test(body)) { reqCacheTtl = "1h"; }
+    context.setVariable("flow.requested_cache_ttl", reqCacheTtl);
+
     try {
       var p = JSON.parse(body), text = "";
       if (p && typeof p.request === "object" && p.request && p.request.contents) {
@@ -1502,7 +1672,13 @@ JS = textwrap.dedent("""\
       if (!model && p && typeof p.model === "string") {
         model = p.model;
       }
-      if (p && p.stream === true) { isStreaming = true; }
+      if (!reqSvcTier && p) {
+        var bodyTier = typeof p.service_tier === "string" ? p.service_tier
+          : (typeof p.serviceTier === "string" ? p.serviceTier
+             : (p.serviceTier && typeof p.serviceTier.type === "string" ? p.serviceTier.type : ""));
+        if (bodyTier && /^[a-z0-9_-]+$/i.test(bodyTier)) { reqSvcTier = bodyTier.toLowerCase(); }
+      }
+      if (p && p.stream === true && !isCountTokens) { isStreaming = true; }
       if (p && p.contents && p.contents.length) {
         var parts = p.contents[p.contents.length - 1].parts || [];
         text = parts.filter(function (x) { return x && x.text && !x.thought; }).map(function (x) { return x.text; }).join(" ");
@@ -1534,80 +1710,495 @@ JS = textwrap.dedent("""\
       clientFormat = "anthropic";
     }
     context.setVariable("flow.client_format", clientFormat);
+    if (reqSvcTier === "reserved") {
+      context.setVariable("flow.vertex_request_type", "dedicated");
+      reqSvcTier = "standard";
+    } else if (reqSvcTier === "auto") {
+      reqSvcTier = "standard";
+    }
+    context.setVariable("flow.service_tier", reqSvcTier || "standard");
+    """)
+
+JS_COST_ENGINE = textwrap.dedent("""\
+    // Fast Pre-Flattened Sharded-KVM 10-Parameter Pricing Evaluator (Rhino ES5 compatible).
+    // Loaded via <IncludeURL>jsc://CostEngine.js</IncludeURL> ONLY in response/SSE scripts:
+    //   - JS-CalculateCost, JS-StreamMetrics, JS-FormatClaudeStream.
+    // On the 99% home-provider hit path, executes ONE ~250-byte JSON.parse(flow.rate_shard_model).
+    function aiCostSanitizeKey(raw) {
+      return String(raw || "").trim().toLowerCase().replace(/[^a-z0-9._-]/g, "-");
+    }
+
+    function aiCostParseShard(raw) {
+      if (!raw) { return null; }
+      var s = String(raw);
+      if (!s || s.charAt(0) !== "{") { s = s.trim(); if (!s) { return null; } }
+      try { return JSON.parse(s); } catch (e) { return null; }
+    }
+
+    function aiCostToInt(v) {
+      if (typeof v === "number") { return v > 0 ? Math.floor(v) : 0; }
+      if (!v) { return 0; }
+      var n = parseInt(v, 10);
+      return (isNaN(n) || n < 0) ? 0 : n;
+    }
+
+    function aiCostToNum(v, fallback) {
+      if (typeof v === "number") { return isFinite(v) ? v : fallback; }
+      if (!v) { return fallback; }
+      var n = parseFloat(v);
+      return (isNaN(n) || !isFinite(n)) ? fallback : n;
+    }
+
+    function aiCostEvaluateAndSet(ctx, usageOverride) {
+      var u = usageOverride || {};
+      var m = aiCostParseShard(ctx.getVariable("flow.rate_shard_model"));
+      var costSource = "kvm:sharded";
+      if (!m || typeof m.input !== "number" || typeof m.output !== "number") {
+        m = aiCostParseShard(ctx.getVariable("flow.rate_shard_defaults"));
+        if (!m || typeof m.input !== "number" || typeof m.output !== "number") {
+          ctx.setVariable("flow.cost_source", "unavailable: missing model shard " + String(ctx.getVariable("flow.rate_base_model") || "unknown"));
+          return null;
+        }
+        costSource = "kvm:default";
+      }
+
+      ctx.setVariable("flow.cost_source", costSource);
+      if (m.tier) { ctx.setVariable("flow.costTier", String(m.tier)); }
+
+      var region = aiCostSanitizeKey(u.region || ctx.getVariable("flow.target_region") || "global") || "global";
+      var serviceTier = aiCostSanitizeKey(u.serviceTier || ctx.getVariable("flow.respServiceTier") || ctx.getVariable("flow.service_tier") || "standard") || "standard";
+      var billingMode = aiCostSanitizeKey(u.billingMode || ctx.getVariable("flow.billing_mode") || "payg") || "payg";
+      if (serviceTier === "auto") { serviceTier = "standard"; }
+      else if (serviceTier === "reserved") { billingMode = "ptu"; serviceTier = "standard"; }
+      ctx.setVariable("flow.target_region", region);
+      ctx.setVariable("flow.service_tier", serviceTier);
+      ctx.setVariable("flow.billing_mode", billingMode);
+
+      if (String(ctx.getVariable("flow.cached") || "") === "true") {
+        ctx.setVariable("flow.context_tier", "standard");
+        ctx.setVariable("flow.rate_multiplier", "0");
+        ctx.setVariable("flow.tx_cost_usd", "0.000000");
+        ctx.setVariable("flow.list_cost_usd", "0.000000");
+        ctx.setVariable("flow.tx_cost_micros", "0");
+        return { costUsd: 0, costMicros: 0 };
+      }
+
+      var promptTokens = u.promptTokens !== undefined ? u.promptTokens : aiCostToInt(ctx.getVariable("flow.promptTokenCount"));
+      var cachedRead = u.cachedReadTokens !== undefined ? u.cachedReadTokens : aiCostToInt(ctx.getVariable("flow.cachedTokenCount"));
+      if (cachedRead > promptTokens) { cachedRead = promptTokens; }
+      var cw5m = u.cacheWrite5mTokens !== undefined ? u.cacheWrite5mTokens : aiCostToInt(ctx.getVariable("flow.cacheWrite5mTokenCount"));
+      var cw1h = u.cacheWrite1hTokens !== undefined ? u.cacheWrite1hTokens : aiCostToInt(ctx.getVariable("flow.cacheWrite1hTokenCount"));
+      var audioIn = u.audioInputTokens !== undefined ? u.audioInputTokens : aiCostToInt(ctx.getVariable("flow.audioInputTokenCount"));
+      var imageIn = u.imageInputTokens !== undefined ? u.imageInputTokens : aiCostToInt(ctx.getVariable("flow.imageInputTokenCount"));
+
+      var remIn = promptTokens - cachedRead;
+      if (cw5m > remIn) { cw5m = remIn; } remIn -= cw5m;
+      if (cw1h > remIn) { cw1h = remIn; } remIn -= cw1h;
+      if (audioIn > remIn) { audioIn = remIn; } remIn -= audioIn;
+      if (imageIn > remIn) { imageIn = remIn; }
+      var uncachedTextIn = remIn - imageIn;
+
+      var effectiveOut = u.effectiveOutputTokens !== undefined ? u.effectiveOutputTokens : aiCostToInt(ctx.getVariable("flow.candidatesTokenCount"));
+      var reasoningOut = u.reasoningTokens !== undefined ? u.reasoningTokens : aiCostToInt(ctx.getVariable("flow.thoughtsTokenCount"));
+      var audioOut = u.audioOutputTokens !== undefined ? u.audioOutputTokens : aiCostToInt(ctx.getVariable("flow.audioOutputTokenCount"));
+      var imageOut = u.imageOutputTokens !== undefined ? u.imageOutputTokens : aiCostToInt(ctx.getVariable("flow.imageOutputTokenCount"));
+
+      var remOut = effectiveOut;
+      if (reasoningOut > remOut) { reasoningOut = remOut; } remOut -= reasoningOut;
+      if (audioOut > remOut) { audioOut = remOut; } remOut -= audioOut;
+      if (imageOut > remOut) { imageOut = remOut; }
+      var visibleTextOut = remOut - imageOut;
+      var webSearches = u.webSearchQueries !== undefined ? u.webSearchQueries : aiCostToInt(ctx.getVariable("flow.webSearchRequests"));
+
+      var effIn = m.input;
+      var effCached = m.cachedInput !== undefined ? m.cachedInput : effIn;
+      var effCw5m = m.cacheWriteInput !== undefined ? m.cacheWriteInput : (effIn * 1.25);
+      var effCw1h = m.cacheWrite1hInput !== undefined ? m.cacheWrite1hInput : (effIn * 2.0);
+      var effAudioIn = m.audioInput !== undefined ? m.audioInput : effIn;
+      var effImageIn = m.imageInput !== undefined ? m.imageInput : effIn;
+      var effOut = m.output;
+      var effReasoningOut = m.reasoningOutput !== undefined ? m.reasoningOutput : effOut;
+      var effAudioOut = m.audioOutput !== undefined ? m.audioOutput : effOut;
+      var effImageOut = m.imageOutput !== undefined ? m.imageOutput : effOut;
+      var cw5Ratio = (m.cacheWriteInput !== undefined && m.input > 0) ? (m.cacheWriteInput / m.input) : 1.25;
+      var cw1hRatio = (m.cacheWrite1hInput !== undefined && m.input > 0) ? (m.cacheWrite1hInput / m.input) : 2.0;
+
+      var contextTierLabel = "standard";
+      if (m.contextTiers && m.contextTiers.length > 0) {
+        var matchedTier = null;
+        for (var ti = 0; ti < m.contextTiers.length; ti++) {
+          var ct = m.contextTiers[ti];
+          if (!ct) { continue; }
+          if (typeof ct.gteTokens === "number" ? (promptTokens >= ct.gteTokens) : (promptTokens > ct.gtTokens)) {
+            matchedTier = ct;
+          }
+        }
+        if (matchedTier) {
+          contextTierLabel = (typeof matchedTier.gteTokens === "number")
+            ? (">=" + Math.round(matchedTier.gteTokens / 1000) + "k")
+            : (">" + Math.round(matchedTier.gtTokens / 1000) + "k");
+          if (typeof matchedTier.multiplier === "number" && matchedTier.multiplier > 0) {
+            var ctm = matchedTier.multiplier;
+            var outCtm = (typeof matchedTier.outputMultiplier === "number" && matchedTier.outputMultiplier > 0) ? matchedTier.outputMultiplier : ctm;
+            effIn *= ctm; effCached *= ctm; effCw5m *= ctm; effCw1h *= ctm; effAudioIn *= ctm; effImageIn *= ctm;
+            effOut *= outCtm; effReasoningOut *= outCtm; effAudioOut *= outCtm; effImageOut *= outCtm;
+          } else {
+            if (typeof matchedTier.input === "number") {
+              effIn = matchedTier.input;
+              effCw5m = (typeof matchedTier.cacheWriteInput === "number") ? matchedTier.cacheWriteInput : (effIn * cw5Ratio);
+              effCw1h = (typeof matchedTier.cacheWrite1hInput === "number") ? matchedTier.cacheWrite1hInput : (effIn * cw1hRatio);
+            }
+            if (typeof matchedTier.cachedInput === "number") { effCached = matchedTier.cachedInput; }
+            if (typeof matchedTier.audioInput === "number") { effAudioIn = matchedTier.audioInput; }
+            if (typeof matchedTier.imageInput === "number") { effImageIn = matchedTier.imageInput; }
+            if (typeof matchedTier.output === "number") {
+              effOut = matchedTier.output;
+              effReasoningOut = (typeof matchedTier.reasoningOutput === "number") ? matchedTier.reasoningOutput : effOut;
+            }
+            if (typeof matchedTier.audioOutput === "number") { effAudioOut = matchedTier.audioOutput; }
+            if (typeof matchedTier.imageOutput === "number") { effImageOut = matchedTier.imageOutput; }
+          }
+        }
+      }
+
+      var billingProvider = String(ctx.getVariable("flow.rate_billing_provider") || m.provider || "google");
+      var crossCloudProvider = (billingProvider !== m.provider)
+        ? aiCostParseShard(ctx.getVariable("flow.rate_shard_provider"))
+        : null;
+
+      var regionMult = 1.0;
+      var regOverride = (m.regions && m.regions[region]) || null;
+      if (regOverride) {
+        if (typeof regOverride.input === "number" && typeof regOverride.output === "number") {
+          regionMult = m.input > 0 ? (regOverride.input / m.input) : 1.0;
+          var ctxScaleIn = m.input > 0 ? (effIn / m.input) : 1.0;
+          var ctxScaleOut = m.output > 0 ? (effOut / m.output) : 1.0;
+          effIn = regOverride.input * ctxScaleIn;
+          effCached = ((typeof regOverride.cachedInput === "number") ? regOverride.cachedInput : regOverride.input) * ctxScaleIn;
+          effCw5m = ((typeof regOverride.cacheWriteInput === "number") ? regOverride.cacheWriteInput : (regOverride.input * cw5Ratio)) * ctxScaleIn;
+          effCw1h = ((typeof regOverride.cacheWrite1hInput === "number") ? regOverride.cacheWrite1hInput : (regOverride.input * cw1hRatio)) * ctxScaleIn;
+          effAudioIn = (typeof regOverride.audioInput === "number") ? regOverride.audioInput : (effAudioIn * regionMult);
+          effImageIn = (typeof regOverride.imageInput === "number") ? regOverride.imageInput : (effImageIn * regionMult);
+          effOut = regOverride.output * ctxScaleOut;
+          effReasoningOut = ((typeof regOverride.reasoningOutput === "number") ? regOverride.reasoningOutput : regOverride.output) * ctxScaleOut;
+          effAudioOut = (typeof regOverride.audioOutput === "number") ? regOverride.audioOutput : (effAudioOut * regionMult);
+          effImageOut = (typeof regOverride.imageOutput === "number") ? regOverride.imageOutput : (effImageOut * regionMult);
+        } else if (typeof regOverride.multiplier === "number" && regOverride.multiplier > 0) {
+          regionMult = regOverride.multiplier;
+          effIn *= regionMult; effCached *= regionMult; effCw5m *= regionMult; effCw1h *= regionMult; effAudioIn *= regionMult; effImageIn *= regionMult;
+          effOut *= regionMult; effReasoningOut *= regionMult; effAudioOut *= regionMult; effImageOut *= regionMult;
+        }
+      } else {
+        var regSource = crossCloudProvider || m;
+        var defReg = regSource.defaultRegion || "global";
+        if (regSource.regionMultipliers && typeof regSource.regionMultipliers[region] === "number") {
+          regionMult = regSource.regionMultipliers[region];
+        } else if (region !== defReg && region !== "global" && typeof regSource.regionalMultiplier === "number" && regSource.regionalMultiplier > 0) {
+          regionMult = regSource.regionalMultiplier;
+        }
+        if (regionMult !== 1.0) {
+          effIn *= regionMult; effCached *= regionMult; effCw5m *= regionMult; effCw1h *= regionMult; effAudioIn *= regionMult; effImageIn *= regionMult;
+          effOut *= regionMult; effReasoningOut *= regionMult; effAudioOut *= regionMult; effImageOut *= regionMult;
+        }
+      }
+
+      var svcMult = 1.0;
+      if (serviceTier !== "standard" && serviceTier !== "default") {
+        if (crossCloudProvider && crossCloudProvider.serviceTiers && typeof crossCloudProvider.serviceTiers[serviceTier] === "number") {
+          svcMult = crossCloudProvider.serviceTiers[serviceTier];
+        } else if (m.serviceTiers && typeof m.serviceTiers[serviceTier] === "number") {
+          svcMult = m.serviceTiers[serviceTier];
+        }
+      }
+
+      var offPeakMult = 1.0;
+      if (m.offPeak && typeof m.offPeak.multiplier === "number" && m.offPeak.multiplier > 0) {
+        var epochMs = aiCostToNum(ctx.getVariable("client.received.start.timestamp"), 0);
+        var dt = epochMs > 0 ? new Date(epochMs) : null;
+        var utcHour = u.utcHour !== undefined ? u.utcHour : (dt ? dt.getUTCHours() : -1);
+        var utcDay = u.utcDay !== undefined ? u.utcDay : (dt ? dt.getUTCDay() : -1);
+        if (utcHour >= 0) {
+          if (m.offPeak.peakUtcWindows && m.offPeak.peakUtcWindows.length) {
+            var isWeekend = (m.offPeak.weekdaysOnly === true) && (utcDay === 0 || utcDay === 6);
+            var inPeak = false;
+            if (!isWeekend) {
+              for (var pw = 0; pw < m.offPeak.peakUtcWindows.length; pw++) {
+                var win = m.offPeak.peakUtcWindows[pw];
+                if (win && win.length >= 2 && utcHour >= win[0] && utcHour < win[1]) { inPeak = true; break; }
+              }
+            }
+            if (!inPeak) { offPeakMult = m.offPeak.multiplier; }
+          } else if (m.offPeak.startUtcHour !== undefined && m.offPeak.endUtcHour !== undefined) {
+            var sHr = m.offPeak.startUtcHour || 0, eHr = m.offPeak.endUtcHour || 0;
+            if (sHr < eHr ? (utcHour >= sHr && utcHour < eHr) : (utcHour >= sHr || utcHour < eHr)) {
+              offPeakMult = m.offPeak.multiplier;
+            }
+          }
+        }
+      }
+
+      var tokenScale = svcMult * offPeakMult;
+      if (tokenScale !== 1.0) {
+        effIn *= tokenScale; effCached *= tokenScale; effCw5m *= tokenScale; effCw1h *= tokenScale; effAudioIn *= tokenScale; effImageIn *= tokenScale;
+        effOut *= tokenScale; effReasoningOut *= tokenScale; effAudioOut *= tokenScale; effImageOut *= tokenScale;
+      }
+
+      var tokenCostUsd = (
+          (uncachedTextIn * effIn) + (audioIn * effAudioIn) + (imageIn * effImageIn)
+        + (cachedRead * effCached) + (cw5m * effCw5m) + (cw1h * effCw1h)
+        + (visibleTextOut * effOut) + (reasoningOut * effReasoningOut)
+        + (audioOut * effAudioOut) + (imageOut * effImageOut)
+      ) / 1000000;
+
+      var listCostUsd = tokenCostUsd + (webSearches * (m.webSearchCostPerQuery || 0)) + (m.requestFeeUsd || 0);
+      var discountMult = aiCostToNum(ctx.getVariable("flow.discount_multiplier"), 1.0);
+      if (discountMult <= 0) { discountMult = 1.0; }
+      var combinedMult = Math.round(regionMult * svcMult * offPeakMult * discountMult * 10000) / 10000;
+      var finalCostUsd = (billingMode === "ptu" || billingMode === "provisioned") ? 0 : (listCostUsd * discountMult);
+      var costMicros = finalCostUsd > 0 ? Math.max(1, Math.round(finalCostUsd * 1000000)) : 0;
+
+      ctx.setVariable("flow.context_tier", contextTierLabel);
+      ctx.setVariable("flow.rate_multiplier", String(combinedMult));
+      ctx.setVariable("flow.list_cost_usd", listCostUsd.toFixed(6));
+      ctx.setVariable("flow.tx_cost_usd", finalCostUsd.toFixed(6));
+      ctx.setVariable("flow.tx_cost_micros", String(costMicros));
+      return { costUsd: finalCostUsd, listCostUsd: listCostUsd, costMicros: costMicros, region: region, contextTier: contextTierLabel, serviceTier: serviceTier, multiplier: combinedMult };
+    }
+    """)
+
+JS_PREP_RATE_LOOKUP = textwrap.dedent("""\
+    // Lightweight standalone request-phase rate lookup & regional Vertex resolver (Rhino ES5).
+    // Runs in ProxyEndpoint PostFlow Request (after /auto, canary & embeddings) WITHOUT loading CostEngine.js.
+    (function () {
+      function sanitizeKey(raw) {
+        return String(raw || "").trim().toLowerCase().replace(/[^a-z0-9._-]/g, "-");
+      }
+      function extractEmbeddedRegion(rawModel) {
+        var s = String(rawModel || "").trim().toLowerCase();
+        var slashMatch = s.match(/^(?:bedrock|azure_ai)\\/([a-z]{2}(?:-[a-z0-9]+)*)\\//);
+        if (slashMatch && slashMatch[1] && slashMatch[1] !== "claude_platform") { return slashMatch[1]; }
+        var dotMatch = s.match(/^(global|us|eu|apac|au)\\.(?:anthropic|amazon|meta|mistral|cohere)\\./);
+        return (dotMatch && dotMatch[1]) ? dotMatch[1] : "";
+      }
+      function normalizeBaseModel(rawModel) {
+        var s = String(rawModel || "").trim();
+        s = s.replace(/^(?:bedrock|azure_ai)\\/[a-z0-9_-]+\\//i, "");
+        s = s.replace(/^(google|anthropic|anthropic-1p|openai|mistral|deepseek|azure|azure_ai|vertex_ai|bedrock|xai|cohere|meta|meta_llama|oci)\\//i, "");
+        s = s.replace(/^(?:global|us|eu|apac|au)\\.(?=amazon\\.)/i, "");
+        s = s.replace(/^(?:(?:global|us|eu|apac|au)\\.)?(?:anthropic|cohere|meta|mistral|xai)\\./i, "");
+        s = s.replace(/^models\\//i, "").replace(/:\\d+$/, "");
+        s = s.split("@")[0].replace(/-\\d{4}-\\d{2}-\\d{2}$/, "").replace(/-(\\d{8})$/, "");
+        if (/^claude-/i.test(s)) { s = s.replace(/-v\\d+$/i, ""); }
+        var lower = s.toLowerCase();
+        if (/^(mistral-(?:large|medium|small)|codestral|devstral|magistral-(?:medium|small)|ministral-(?:3b|8b|14b))-\\d{4}$/.test(lower)) {
+          return lower.replace(/-\\d{4}$/, "-latest");
+        }
+        return sanitizeKey(s);
+      }
+      function resolveBillingProvider(tp, baseModel, rawModel) {
+        var raw = String(rawModel || "").toLowerCase();
+        var p = String(tp || "google").toLowerCase();
+        if (/^bedrock\\/|^(?:global|us|eu|apac|au)\\.(?:anthropic|amazon|meta|mistral|cohere)\\.|^amazon\\./.test(raw) || /^amazon\\./.test(baseModel)) { return "bedrock"; }
+        if (p === "anthropic") { return "vertex-anthropic"; }
+        if (p === "ext-anthropic") { return "anthropic-1p"; }
+        if (p === "ext-openai") { return "openai"; }
+        if (p === "ext-azure") { return "azure"; }
+        if (p === "ext-mistral") { return "mistral"; }
+        if (p === "ext-deepseek") { return "deepseek"; }
+        if (/^grok-/.test(baseModel) || /^xai\\//.test(raw)) { return "xai"; }
+        if (/^(command-|embed-v)/.test(baseModel) || /^cohere\\//.test(raw)) { return "cohere"; }
+        if (/^llama-/.test(baseModel) || /^meta[_-]/.test(raw)) { return "meta"; }
+        if (/^(mistral-|codestral|devstral|magistral|ministral|pixtral)/.test(baseModel)) { return "mistral"; }
+        if (/^deepseek-/.test(baseModel)) { return "deepseek"; }
+        if (p === "openai") {
+          if (/^claude/.test(baseModel)) { return "vertex-anthropic"; }
+          if (/^(gpt-|o[1345](-|$)|text-embedding-3-)/.test(baseModel)) { return "openai"; }
+          return "google";
+        }
+        return "google";
+      }
+
+      var fallbackUsed = String(context.getVariable("flow.fallback_used") || "") === "true";
+      var finopsPol = {};
+      var rawPol = context.getVariable("verifyapikey.VA-VerifyAPIKey.apiproduct.finops.policy");
+      if (rawPol) { try { finopsPol = JSON.parse(String(rawPol)) || {}; } catch (e) { finopsPol = {}; } }
+
+      var bMode = sanitizeKey(
+        context.getVariable("verifyapikey.VA-VerifyAPIKey.apiproduct.finops.billing_mode")
+        || finopsPol.billingMode || "payg"
+      ) || "payg";
+      var vtxReqType = String(context.getVariable("flow.vertex_request_type") || "");
+      if (vtxReqType === "dedicated") { bMode = "ptu"; }
+      else if (vtxReqType === "shared") { bMode = "payg"; }
+
+      var dMultRaw = parseFloat(
+        context.getVariable("verifyapikey.VA-VerifyAPIKey.apiproduct.finops.discount_multiplier")
+        || finopsPol.discountMultiplier || "1"
+      );
+      var dMult = (isNaN(dMultRaw) || !isFinite(dMultRaw) || dMultRaw <= 0) ? 1.0 : dMultRaw;
+      context.setVariable("flow.billing_mode", bMode);
+      context.setVariable("flow.discount_multiplier", String(dMult));
+
+      var rawModel = String(context.getVariable("flow.raw_model") || "");
+      var activeModel = String(context.getVariable("flow.model") || context.getVariable("flow.target_model") || rawModel || "default");
+      var baseModel = normalizeBaseModel(activeModel) || "default";
+      var prefixSource = (rawModel && normalizeBaseModel(rawModel) === baseModel) ? rawModel : activeModel;
+
+      var defaultReg = sanitizeKey((typeof properties !== "undefined" && properties && properties.defaultRegion) || "global") || "global";
+      var region = defaultReg;
+      var reqReg = "", embReg = "", prodReg = "";
+      if (fallbackUsed) {
+        region = "global";
+      } else {
+        var allowAttr = context.getVariable("verifyapikey.VA-VerifyAPIKey.apiproduct.routing.allow_region_override");
+        var allowOverride = (allowAttr !== null && allowAttr !== "")
+          ? String(allowAttr).toLowerCase() !== "false"
+          : (finopsPol.allowRegionOverride !== false);
+        reqReg = allowOverride ? String(context.getVariable("flow.requested_region") || "") : "";
+        embReg = extractEmbeddedRegion(prefixSource);
+        prodReg = String(
+          context.getVariable("verifyapikey.VA-VerifyAPIKey.apiproduct.routing.region")
+          || context.getVariable("verifyapikey.VA-VerifyAPIKey.apiproduct.routing.vertex_region")
+          || finopsPol.region || ""
+        );
+        var candidate = sanitizeKey(reqReg || embReg || prodReg || defaultReg);
+        if (candidate && /^[a-z0-9-]+$/.test(candidate)) { region = candidate; }
+      }
+
+      var tp = String(context.getVariable("flow.target_provider") || "google");
+      var billingProvider = resolveBillingProvider(tp, baseModel, prefixSource);
+      if ((tp === "ext-openai" || tp === "ext-anthropic" || tp === "ext-mistral" || tp === "ext-deepseek") && !reqReg && !embReg && !prodReg) {
+        region = "global";
+      } else if (tp === "ext-azure" && !reqReg && !embReg && !prodReg) {
+        var azReg = sanitizeKey(context.getVariable("verifyapikey.VA-VerifyAPIKey.apiproduct.routing.azure_region") || "eastus");
+        if (azReg && /^[a-z0-9-]+$/.test(azReg)) { region = azReg; }
+      } else if (billingProvider === "bedrock" && !reqReg && !embReg && !prodReg) {
+        region = "us-east-1";
+      }
+
+      var vtxLoc = (billingProvider === "google" || billingProvider === "vertex-anthropic") ? region : "global";
+      context.setVariable("flow.target_region", region);
+      context.setVariable("flow.vertex_location", vtxLoc);
+      context.setVariable("flow.vertex_host", vtxLoc === "global" ? "aiplatform.googleapis.com" : (vtxLoc + "-aiplatform.googleapis.com"));
+      context.setVariable("flow.rate_base_model", baseModel);
+      context.setVariable("flow.rate_billing_provider", billingProvider);
+      context.setVariable("flow.kvm_key_model", "model__" + baseModel);
+      context.setVariable("flow.kvm_key_provider", "provider__" + billingProvider);
+      context.setVariable("flow.rate_shard_model", "");
+      context.setVariable("flow.rate_shard_provider", "");
+    })();
     """)
 
 JS_CALCULATE_COST = textwrap.dedent("""\
-    // Calculate per-request LLM cost from the environment KVM rate card (flow.model_rates_json)
-    // using uncached input tokens, context-cached input tokens, and output + thinking tokens.
-    // Rate card schema (USD per 1M tokens):
-    //   {"<model>": {"input": 0.50, "cachedInput": 0.05, "output": 3.00}, "default": {...}}
-    // Single source of truth: never guesses prices when the KVM rate card is missing or malformed.
+    // Buffered PostFlow cost calculation using pre-flattened KVM shards & native EV-* variables.
+    // Eliminates JSON.parse(response.content) on 99.9% of buffered text/embedding responses by
+    // gating body parsing behind fast C-string indexOf() checks for AUDIO/IMAGE/webSearch/billed_units.
     (function () {
-      function toInt(v) {
-        var n = parseInt(v, 10);
-        return (isNaN(n) || n < 0) ? 0 : n;
-      }
-
-      var rawCard = context.getVariable("flow.model_rates_json");
-      if (!rawCard) {
-        context.setVariable("flow.cost_source", "unavailable: missing rate card");
-        return;
-      }
-      var card;
-      try {
-        card = JSON.parse(String(rawCard));
-      } catch (e) {
-        context.setVariable("flow.cost_source", "unavailable: malformed rate card");
-        return;
-      }
-      if (!card || typeof card !== "object") {
-        context.setVariable("flow.cost_source", "unavailable: malformed rate card");
-        return;
-      }
-
-      var rawModel = String(context.getVariable("flow.target_model") || context.getVariable("flow.model") || "");
-      var baseModel = rawModel.replace(/^(google|anthropic)\\//, "").replace(/^models\\//, "").split("@")[0];
-      var rate = (baseModel && card[baseModel]) || card["default"];
-      if (!rate || typeof rate.input !== "number" || typeof rate.output !== "number") {
-        context.setVariable("flow.cost_source", "unavailable: unpriced model " + (baseModel || "unknown"));
-        return;
-      }
-
-      context.setVariable("flow.cost_source", "kvm");
-      if (rate.tier) {
-        context.setVariable("flow.costTier", String(rate.tier));
-      }
-
-      var isSemanticCacheHit = String(context.getVariable("flow.cached") || "") === "true";
-      if (isSemanticCacheHit) {
-        context.setVariable("flow.tx_cost_usd", "0.000000");
-        context.setVariable("flow.tx_cost_micros", "0");
-        return;
-      }
-
-      var promptTokens = toInt(context.getVariable("flow.promptTokenCount"));
-      var rawCached = toInt(context.getVariable("flow.cachedTokenCount"));
-      // Clamp cached tokens to promptTokens so malformed provider telemetry never yields negative input cost.
+      var promptTokens = aiCostToInt(context.getVariable("flow.promptTokenCount"));
+      var rawCached = aiCostToInt(context.getVariable("flow.cachedTokenCount"))
+        || aiCostToInt(context.getVariable("flow.deepseekCacheHitTokens"));
       var cachedTokens = rawCached > promptTokens ? promptTokens : rawCached;
-      var uncachedInputTokens = promptTokens - cachedTokens;
-      var candidatesTokens = toInt(context.getVariable("flow.candidatesTokenCount"));
-      var thoughtsTokens = toInt(context.getVariable("flow.thoughtsTokenCount"));
-      // Thinking / reasoning tokens are billed at the output token rate.
-      var effectiveOutputTokens = candidatesTokens + thoughtsTokens;
-      var existingTotal = toInt(context.getVariable("flow.totalTokenCount"));
+      var candidatesTokens = aiCostToInt(context.getVariable("flow.candidatesTokenCount"));
+      var thoughtsTokens = aiCostToInt(context.getVariable("flow.thoughtsTokenCount"));
+      var existingTotal = aiCostToInt(context.getVariable("flow.totalTokenCount"));
+      var audioIn = aiCostToInt(context.getVariable("flow.audioInputTokenCount"));
+      var audioOut = aiCostToInt(context.getVariable("flow.audioOutputTokenCount"));
+      var imageIn = aiCostToInt(context.getVariable("flow.imageInputTokenCount"));
+      var imageOut = aiCostToInt(context.getVariable("flow.imageOutputTokenCount"));
+      var webSearches = aiCostToInt(context.getVariable("flow.webSearchRequests"));
+
+      var tp = String(context.getVariable("flow.target_provider") || "google");
+      if (tp !== "embeddings") {
+        var bodyStr = context.getVariable("response.content");
+        if (bodyStr) {
+          var s = String(bodyStr);
+          var hasGeminiNested = (tp === "google") && (
+            s.indexOf('"AUDIO"') !== -1 || s.indexOf('"IMAGE"') !== -1 || s.indexOf('"webSearchQueries"') !== -1
+          );
+          var hasOpenAISearch = (s.indexOf('"web_search_call"') !== -1);
+          var hasCohereBilled = (promptTokens === 0 && s.indexOf('"billed_units"') !== -1);
+          if (hasGeminiNested || hasOpenAISearch || hasCohereBilled) {
+            try {
+              var parsed = JSON.parse(s);
+              if (hasGeminiNested) {
+                var um = parsed.usageMetadata || {};
+                var pDetails = um.promptTokensDetails || [];
+                var gAudIn = 0, gImgIn = 0;
+                for (var i = 0; i < pDetails.length; i++) {
+                  var pm = String((pDetails[i] && pDetails[i].modality) || "").toUpperCase();
+                  if (pm === "AUDIO") { gAudIn += aiCostToInt(pDetails[i].tokenCount); }
+                  else if (pm === "IMAGE") { gImgIn += aiCostToInt(pDetails[i].tokenCount); }
+                }
+                if (gAudIn > 0) { audioIn = gAudIn; }
+                if (gImgIn > 0) { imageIn = gImgIn; }
+                var cDetails = um.candidatesTokensDetails || [];
+                var gAudOut = 0, gImgOut = 0;
+                for (var j = 0; j < cDetails.length; j++) {
+                  var cm = String((cDetails[j] && cDetails[j].modality) || "").toUpperCase();
+                  if (cm === "AUDIO") { gAudOut += aiCostToInt(cDetails[j].tokenCount); }
+                  else if (cm === "IMAGE") { gImgOut += aiCostToInt(cDetails[j].tokenCount); }
+                }
+                if (gAudOut > 0) { audioOut = gAudOut; }
+                if (gImgOut > 0) { imageOut = gImgOut; }
+                var gm = parsed.candidates && parsed.candidates[0] && parsed.candidates[0].groundingMetadata;
+                if (gm && gm.webSearchQueries && gm.webSearchQueries.length) {
+                  webSearches = gm.webSearchQueries.length;
+                }
+              }
+              if (hasOpenAISearch && parsed.output && parsed.output.length) {
+                var oaiSearches = 0;
+                for (var oi = 0; oi < parsed.output.length; oi++) {
+                  if (parsed.output[oi] && parsed.output[oi].type === "web_search_call") { oaiSearches++; }
+                }
+                if (oaiSearches > 0) { webSearches = oaiSearches; }
+              }
+              if (hasCohereBilled && parsed.usage && parsed.usage.billed_units) {
+                var bu = parsed.usage.billed_units;
+                promptTokens = aiCostToInt(bu.input_tokens);
+                candidatesTokens = aiCostToInt(bu.output_tokens);
+                if (bu.search_units) { webSearches = aiCostToInt(bu.search_units); }
+                context.setVariable("flow.promptTokenCount", String(promptTokens));
+              }
+            } catch (e) { /* non-JSON body */ }
+          }
+        }
+      }
+
+      // Auto-detect additive (Vertex Gemini) vs inclusive (OpenAI 1P) reasoning/thoughts tokens.
+      var addThoughts = (tp === "google")
+        ? thoughtsTokens
+        : ((thoughtsTokens > 0 && existingTotal >= (promptTokens + candidatesTokens + thoughtsTokens)) ? thoughtsTokens : 0);
+      var effectiveOutputTokens = candidatesTokens + addThoughts;
       var computedTotal = promptTokens + effectiveOutputTokens;
       var totalTokens = existingTotal > computedTotal ? existingTotal : computedTotal;
 
       context.setVariable("flow.cachedTokenCount", String(cachedTokens));
       context.setVariable("flow.candidatesTokenCount", String(effectiveOutputTokens));
       context.setVariable("flow.totalTokenCount", String(totalTokens));
+      if (webSearches > 0) { context.setVariable("flow.webSearchRequests", String(webSearches)); }
 
-      var cachedRate = (typeof rate.cachedInput === "number" && rate.cachedInput >= 0) ? rate.cachedInput : rate.input;
-      var costUsd = ((uncachedInputTokens * rate.input) + (cachedTokens * cachedRate) + (effectiveOutputTokens * rate.output)) / 1000000;
-      var costMicros = costUsd > 0 ? Math.max(1, Math.round(costUsd * 1000000)) : 0;
+      // Reconcile authoritative Vertex trafficType & Azure x-ms-region response telemetry.
+      var evalOpts = {
+        promptTokens: promptTokens,
+        cachedReadTokens: cachedTokens,
+        audioInputTokens: audioIn,
+        imageInputTokens: imageIn,
+        effectiveOutputTokens: effectiveOutputTokens,
+        reasoningTokens: thoughtsTokens,
+        audioOutputTokens: audioOut,
+        imageOutputTokens: imageOut,
+        webSearchQueries: webSearches
+      };
+      var vtxTraffic = String(context.getVariable("flow.vertexTrafficType") || "").toUpperCase();
+      if (vtxTraffic === "PROVISIONED_THROUGHPUT") { evalOpts.billingMode = "ptu"; }
+      else if (vtxTraffic === "ON_DEMAND") { evalOpts.billingMode = "payg"; evalOpts.serviceTier = "standard"; }
+      else if (vtxTraffic === "ON_DEMAND_PRIORITY") { evalOpts.billingMode = "payg"; evalOpts.serviceTier = "priority"; }
+      else if (vtxTraffic === "ON_DEMAND_FLEX") { evalOpts.billingMode = "payg"; evalOpts.serviceTier = "flex"; }
 
-      context.setVariable("flow.tx_cost_usd", costUsd.toFixed(6));
-      context.setVariable("flow.tx_cost_micros", String(costMicros));
+      var msReg = String(context.getVariable("response.header.x-ms-region") || "").trim().toLowerCase().replace(/\\s+/g, "");
+      if (msReg && /^[a-z0-9-]+$/.test(msReg)) { evalOpts.region = msReg; }
+
+      aiCostEvaluateAndSet(context, evalOpts);
     })();
     """)
 
@@ -1617,31 +2208,6 @@ JS_STREAM_METRICS = textwrap.dedent("""\
     // never re-trigger LTQ-TokenCountSSE or DC-ModelAnalytics a second time.
     context.setVariable("flow.stream_done", "false");
     context.setVariable("flow.currentChunkText", "");
-    function computeStreamCost(promptTokens, cachedTokens, candidatesTokens, thoughtsTokens) {
-      var rawCard = context.getVariable("flow.model_rates_json");
-      if (!rawCard) { return; }
-      try {
-        var card = JSON.parse(String(rawCard));
-        if (!card || typeof card !== "object") { return; }
-        var rawModel = String(context.getVariable("flow.target_model") || context.getVariable("flow.model") || "");
-        var baseModel = rawModel.replace(/^(google|anthropic)\\//, "").replace(/^models\\//, "").split("@")[0];
-        var rate = (baseModel && card[baseModel]) || card["default"];
-        if (!rate || typeof rate.input !== "number" || typeof rate.output !== "number") { return; }
-        var p = promptTokens > 0 ? promptTokens : 0;
-        var c = cachedTokens > 0 ? (cachedTokens > p ? p : cachedTokens) : 0;
-        var out = (candidatesTokens > 0 ? candidatesTokens : 0) + (thoughtsTokens > 0 ? thoughtsTokens : 0);
-        var cachedRate = (typeof rate.cachedInput === "number" && rate.cachedInput >= 0) ? rate.cachedInput : rate.input;
-        var costUsd = (((p - c) * rate.input) + (c * cachedRate) + (out * rate.output)) / 1000000;
-        var costMicros = costUsd > 0 ? Math.max(1, Math.round(costUsd * 1000000)) : 0;
-        context.setVariable("flow.cost_source", "kvm");
-        if (rate.tier) { context.setVariable("flow.costTier", String(rate.tier)); }
-        context.setVariable("flow.cachedTokenCount", String(c));
-        context.setVariable("flow.tx_cost_usd", costUsd.toFixed(6));
-        context.setVariable("flow.tx_cost_micros", String(costMicros));
-      } catch (ce) {
-        context.setVariable("flow.cost_source", "unavailable: malformed rate card");
-      }
-    }
     try {
       var raw = context.getVariable("response.event.current.data") || "";
       if (raw) {
@@ -1675,26 +2241,76 @@ JS_STREAM_METRICS = textwrap.dedent("""\
 
           var u = ev.usageMetadata;
           if (u) {
-            if (u.promptTokenCount !== undefined) { context.setVariable("flow.promptTokenCount", String(u.promptTokenCount)); }
-            if (u.cachedContentTokenCount !== undefined) { context.setVariable("flow.cachedTokenCount", String(u.cachedContentTokenCount)); }
-            if (u.candidatesTokenCount !== undefined) { context.setVariable("flow.candidatesTokenCount", String(u.candidatesTokenCount)); }
-            if (u.thoughtsTokenCount !== undefined) { context.setVariable("flow.thoughtsTokenCount", String(u.thoughtsTokenCount)); }
-            if (u.totalTokenCount !== undefined) { context.setVariable("flow.totalTokenCount", String(u.totalTokenCount)); }
+            var gp = u.promptTokenCount || 0, gc = u.cachedContentTokenCount || 0;
+            var gcand = u.candidatesTokenCount || 0, gth = u.thoughtsTokenCount || 0;
+            var gtot = u.totalTokenCount !== undefined ? u.totalTokenCount : (gp + gcand + gth);
+            var gAudIn = 0, gImgIn = 0, gAudOut = 0, gImgOut = 0;
+            if (u.promptTokensDetails && u.promptTokensDetails.length) {
+              for (var pi = 0; pi < u.promptTokensDetails.length; pi++) {
+                var pMod = String((u.promptTokensDetails[pi] && u.promptTokensDetails[pi].modality) || "").toUpperCase();
+                if (pMod === "AUDIO") { gAudIn += u.promptTokensDetails[pi].tokenCount || 0; }
+                else if (pMod === "IMAGE") { gImgIn += u.promptTokensDetails[pi].tokenCount || 0; }
+              }
+            }
+            if (u.candidatesTokensDetails && u.candidatesTokensDetails.length) {
+              for (var ci = 0; ci < u.candidatesTokensDetails.length; ci++) {
+                var cMod = String((u.candidatesTokensDetails[ci] && u.candidatesTokensDetails[ci].modality) || "").toUpperCase();
+                if (cMod === "AUDIO") { gAudOut += u.candidatesTokensDetails[ci].tokenCount || 0; }
+                else if (cMod === "IMAGE") { gImgOut += u.candidatesTokensDetails[ci].tokenCount || 0; }
+              }
+            }
+            var sTraffic = String(u.trafficType || "").toUpperCase();
+            var sBMode = "", sSvcTier = "";
+            if (sTraffic === "PROVISIONED_THROUGHPUT") { sBMode = "ptu"; }
+            else if (sTraffic === "ON_DEMAND") { sBMode = "payg"; sSvcTier = "standard"; }
+            else if (sTraffic === "ON_DEMAND_PRIORITY") { sBMode = "payg"; sSvcTier = "priority"; }
+            else if (sTraffic === "ON_DEMAND_FLEX") { sBMode = "payg"; sSvcTier = "flex"; }
+            if (sBMode) { context.setVariable("flow.billing_mode", sBMode); }
+            if (sSvcTier) { context.setVariable("flow.service_tier", sSvcTier); }
+            context.setVariable("flow.promptTokenCount", String(gp));
+            context.setVariable("flow.cachedTokenCount", String(gc));
+            context.setVariable("flow.candidatesTokenCount", String(gcand + gth));
+            context.setVariable("flow.thoughtsTokenCount", String(gth));
+            context.setVariable("flow.totalTokenCount", String(gtot));
             // Intermediate Gemini chunks can carry candidatesTokenCount; only finishReason marks the single final chunk.
             if (ev.candidates && ev.candidates[0] && ev.candidates[0].finishReason) {
               context.setVariable("flow.stream_done", "true");
-              computeStreamCost(u.promptTokenCount || 0, u.cachedContentTokenCount || 0, u.candidatesTokenCount || 0, u.thoughtsTokenCount || 0);
+              if (typeof aiCostEvaluateAndSet === "function") {
+                var sseEval = {
+                  promptTokens: gp, cachedReadTokens: gc, audioInputTokens: gAudIn, imageInputTokens: gImgIn,
+                  effectiveOutputTokens: gcand + gth, reasoningTokens: gth, audioOutputTokens: gAudOut, imageOutputTokens: gImgOut
+                };
+                if (sBMode) { sseEval.billingMode = sBMode; }
+                if (sSvcTier) { sseEval.serviceTier = sSvcTier; }
+                aiCostEvaluateAndSet(context, sseEval);
+              }
             }
           } else if (ev.usage && (ev.usage.total_tokens !== undefined || ev.usage.prompt_tokens !== undefined)) {
             var oaiP = ev.usage.prompt_tokens || 0, oaiC = ev.usage.completion_tokens || 0;
-            var oaiCached = (ev.usage.prompt_tokens_details && ev.usage.prompt_tokens_details.cached_tokens) || 0;
-            var oaiT = ev.usage.total_tokens !== undefined ? ev.usage.total_tokens : (oaiP + oaiC);
+            var oaiCached = (ev.usage.prompt_tokens_details && ev.usage.prompt_tokens_details.cached_tokens) || ev.usage.prompt_cache_hit_tokens || 0;
+            var oaiAudIn = (ev.usage.prompt_tokens_details && ev.usage.prompt_tokens_details.audio_tokens) || 0;
+            var oaiImgIn = (ev.usage.prompt_tokens_details && ev.usage.prompt_tokens_details.image_tokens) || 0;
+            var oaiReason = (ev.usage.completion_tokens_details && ev.usage.completion_tokens_details.reasoning_tokens) || 0;
+            var oaiAudOut = (ev.usage.completion_tokens_details && ev.usage.completion_tokens_details.audio_tokens) || 0;
+            var oaiImgOut = (ev.usage.completion_tokens_details && ev.usage.completion_tokens_details.image_tokens) || 0;
+            var oaiRawTot = ev.usage.total_tokens !== undefined ? ev.usage.total_tokens : (oaiP + oaiC);
+            var oaiAddReason = (oaiReason > 0 && oaiRawTot >= (oaiP + oaiC + oaiReason)) ? oaiReason : 0;
+            var oaiOut = oaiC + oaiAddReason;
+            var oaiT = oaiRawTot > (oaiP + oaiOut) ? oaiRawTot : (oaiP + oaiOut);
             context.setVariable("flow.promptTokenCount", String(oaiP));
             context.setVariable("flow.cachedTokenCount", String(oaiCached));
-            context.setVariable("flow.candidatesTokenCount", String(oaiC));
+            context.setVariable("flow.candidatesTokenCount", String(oaiOut));
+            context.setVariable("flow.thoughtsTokenCount", String(oaiReason));
             context.setVariable("flow.totalTokenCount", String(oaiT));
             context.setVariable("flow.stream_done", "true");
-            computeStreamCost(oaiP, oaiCached, oaiC, 0);
+            if (typeof aiCostEvaluateAndSet === "function") {
+              var oaiEval = {
+                promptTokens: oaiP, cachedReadTokens: oaiCached, audioInputTokens: oaiAudIn, imageInputTokens: oaiImgIn,
+                effectiveOutputTokens: oaiOut, reasoningTokens: oaiReason, audioOutputTokens: oaiAudOut, imageOutputTokens: oaiImgOut
+              };
+              if (ev.service_tier && typeof ev.service_tier === "string") { oaiEval.serviceTier = ev.service_tier; }
+              aiCostEvaluateAndSet(context, oaiEval);
+            }
           }
         }
       }
@@ -1756,7 +2372,8 @@ JS_CLAUDE_REQ = textwrap.dedent("""\
           "effort-2025-11-24": true,
           "token-efficient-tools-2025-02-19": true,
           "computer-use-2025-01-24": true,
-          "context-1m-2025-08-07": true
+          "context-1m-2025-08-07": true,
+          "extended-cache-ttl-2025-04-11": true
         };
         var flags = String(betaHdr).split(","), kept = [];
         for (var f = 0; f < flags.length; f++) {
@@ -1941,14 +2558,31 @@ JS_CLAUDE_RESP = textwrap.dedent("""\
       var u = c.usage || {};
       var rawIn = u.input_tokens || 0;
       var cacheRead = u.cache_read_input_tokens || 0;
-      var cacheCreate = u.cache_creation_input_tokens || 0;
-      var pin = rawIn + cacheRead + cacheCreate;
+      var cacheCreateTotal = u.cache_creation_input_tokens || 0;
+      var ccObj = (u.cache_creation && typeof u.cache_creation === "object") ? u.cache_creation : {};
+      var cw1h = 0, cw5m = 0;
+      if (ccObj.ephemeral_1h_input_tokens !== undefined || ccObj.ephemeral_5m_input_tokens !== undefined) {
+        cw1h = ccObj.ephemeral_1h_input_tokens || 0;
+        cw5m = ccObj.ephemeral_5m_input_tokens !== undefined ? (ccObj.ephemeral_5m_input_tokens || 0) : Math.max(0, cacheCreateTotal - cw1h);
+      } else if (cacheCreateTotal > 0) {
+        if (String(context.getVariable("flow.requested_cache_ttl") || "5m") === "1h") { cw1h = cacheCreateTotal; }
+        else { cw5m = cacheCreateTotal; }
+      }
+      if ((cw5m + cw1h) > cacheCreateTotal) { cacheCreateTotal = cw5m + cw1h; }
+      var pin = rawIn + cacheRead + cacheCreateTotal;
       var pout = u.output_tokens || 0;
+      var webSearches = (u.server_tool_use && u.server_tool_use.web_search_requests) || 0;
       if (u.input_tokens !== undefined || u.output_tokens !== undefined || u.cache_read_input_tokens !== undefined) {
         context.setVariable("flow.promptTokenCount", String(pin));
         context.setVariable("flow.cachedTokenCount", String(cacheRead));
+        context.setVariable("flow.cacheWrite5mTokenCount", String(cw5m));
+        context.setVariable("flow.cacheWrite1hTokenCount", String(cw1h));
         context.setVariable("flow.candidatesTokenCount", String(pout));
         context.setVariable("flow.totalTokenCount", String(pin + pout));
+      }
+      if (webSearches > 0) { context.setVariable("flow.webSearchRequests", String(webSearches)); }
+      if (u.service_tier && typeof u.service_tier === "string") {
+        context.setVariable("flow.service_tier", u.service_tier.toLowerCase());
       }
       if (Object.prototype.toString.call(c.content) === "[object Array]") {
         var parts = [], text = "", fullText = "", oaiToolCalls = [];
@@ -2007,31 +2641,6 @@ JS_CLAUDE_STREAM = textwrap.dedent("""\
     // flow.convert_claude_to_gemini_resp === "true", or preserves native Anthropic SSE otherwise.
     context.setVariable("flow.stream_done", "false");
     context.setVariable("flow.currentChunkText", "");
-    function computeClaudeStreamCost(promptTokens, cachedTokens, outputTokens) {
-      var rawCard = context.getVariable("flow.model_rates_json");
-      if (!rawCard) { return; }
-      try {
-        var card = JSON.parse(String(rawCard));
-        if (!card || typeof card !== "object") { return; }
-        var rawModel = String(context.getVariable("flow.target_model") || context.getVariable("flow.model") || "");
-        var baseModel = rawModel.replace(/^(google|anthropic)\\//, "").replace(/^models\\//, "").split("@")[0];
-        var rate = (baseModel && card[baseModel]) || card["default"];
-        if (!rate || typeof rate.input !== "number" || typeof rate.output !== "number") { return; }
-        var p = promptTokens > 0 ? promptTokens : 0;
-        var c = cachedTokens > 0 ? (cachedTokens > p ? p : cachedTokens) : 0;
-        var out = outputTokens > 0 ? outputTokens : 0;
-        var cachedRate = (typeof rate.cachedInput === "number" && rate.cachedInput >= 0) ? rate.cachedInput : rate.input;
-        var costUsd = (((p - c) * rate.input) + (c * cachedRate) + (out * rate.output)) / 1000000;
-        var costMicros = costUsd > 0 ? Math.max(1, Math.round(costUsd * 1000000)) : 0;
-        context.setVariable("flow.cost_source", "kvm");
-        if (rate.tier) { context.setVariable("flow.costTier", String(rate.tier)); }
-        context.setVariable("flow.cachedTokenCount", String(c));
-        context.setVariable("flow.tx_cost_usd", costUsd.toFixed(6));
-        context.setVariable("flow.tx_cost_micros", String(costMicros));
-      } catch (ce) {
-        context.setVariable("flow.cost_source", "unavailable: malformed rate card");
-      }
-    }
     try {
       var raw = context.getVariable("response.event.current.data") || "";
       var convert = context.getVariable("flow.convert_claude_to_gemini_resp") === "true";
@@ -2063,9 +2672,21 @@ JS_CLAUDE_STREAM = textwrap.dedent("""\
           }
           var mCacheRead = mu.cache_read_input_tokens || 0;
           var mCacheCreate = mu.cache_creation_input_tokens || 0;
+          var mCcObj = (mu.cache_creation && typeof mu.cache_creation === "object") ? mu.cache_creation : {};
+          var mCw1h = 0, mCw5m = 0;
+          if (mCcObj.ephemeral_1h_input_tokens !== undefined || mCcObj.ephemeral_5m_input_tokens !== undefined) {
+            mCw1h = mCcObj.ephemeral_1h_input_tokens || 0;
+            mCw5m = mCcObj.ephemeral_5m_input_tokens !== undefined ? (mCcObj.ephemeral_5m_input_tokens || 0) : Math.max(0, mCacheCreate - mCw1h);
+          } else if (mCacheCreate > 0) {
+            if (String(context.getVariable("flow.requested_cache_ttl") || "5m") === "1h") { mCw1h = mCacheCreate; }
+            else { mCw5m = mCacheCreate; }
+          }
+          if ((mCw5m + mCw1h) > mCacheCreate) { mCacheCreate = mCw5m + mCw1h; }
           var mTotalIn = (mu.input_tokens || 0) + mCacheRead + mCacheCreate;
           context.setVariable("flow.claude_input_tokens", String(mTotalIn));
           context.setVariable("flow.claude_cached_tokens", String(mCacheRead));
+          context.setVariable("flow.cacheWrite5mTokenCount", String(mCw5m));
+          context.setVariable("flow.cacheWrite1hTokenCount", String(mCw1h));
           context.setVariable("flow.promptTokenCount", String(mTotalIn));
           context.setVariable("flow.cachedTokenCount", String(mCacheRead));
           if (mediate) { suppress(); }
@@ -2140,13 +2761,26 @@ JS_CLAUDE_STREAM = textwrap.dedent("""\
             cachedIn = ev.usage.cache_read_input_tokens || 0;
           }
           var pout = (ev.usage && ev.usage.output_tokens) || 0;
+          var cWebSearches = (ev.usage && ev.usage.server_tool_use && ev.usage.server_tool_use.web_search_requests) || 0;
           var tot = pin + pout;
           context.setVariable("flow.promptTokenCount", String(pin));
           context.setVariable("flow.cachedTokenCount", String(cachedIn));
           context.setVariable("flow.candidatesTokenCount", String(pout));
           context.setVariable("flow.totalTokenCount", String(tot));
+          if (cWebSearches > 0) { context.setVariable("flow.webSearchRequests", String(cWebSearches)); }
           context.setVariable("flow.stream_done", "true");
-          computeClaudeStreamCost(pin, cachedIn, pout);
+          if (typeof aiCostEvaluateAndSet === "function") {
+            var clEval = {
+              promptTokens: pin,
+              cachedReadTokens: cachedIn,
+              cacheWrite5mTokens: aiCostToInt(context.getVariable("flow.cacheWrite5mTokenCount")),
+              cacheWrite1hTokens: aiCostToInt(context.getVariable("flow.cacheWrite1hTokenCount")),
+              effectiveOutputTokens: pout,
+              webSearchQueries: cWebSearches
+            };
+            if (ev.usage && ev.usage.service_tier) { clEval.serviceTier = ev.usage.service_tier; }
+            aiCostEvaluateAndSet(context, clEval);
+          }
           if (convert) {
             var sr = (ev.delta && ev.delta.stop_reason) || "end_turn";
             var fin = sr === "max_tokens" ? "MAX_TOKENS" : (sr === "refusal" ? "SAFETY" : "STOP");
@@ -2349,6 +2983,7 @@ JS_PREP_FALLBACK = textwrap.dedent("""\
       context.setVariable("flow.fallback_reason", "upstream_" + status);
       context.setVariable("flow.fallback_model", fbModel);
       context.setVariable("flow.model", fbModel);
+      context.setVariable("flow.target_region", "global");
       context.setVariable("flow.fallback_body", fbBody);
     })();
     """)

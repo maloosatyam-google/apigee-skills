@@ -617,6 +617,27 @@ def ai_checks(policies, conditions, proxy_op_mode=None, proxy_default_fmt=None, 
             err(f"RaiseFault '{n}' contains inline <LLMResponse> - author a named AssignMessage with <LLMResponse> "
                 f"and reference it from a <FaultRule> instead")
 
+    if endpoints:
+        has_router_or_emb = any(
+            ep.tag == "ProxyEndpoint" and (
+                ep.find(".//Step[Name='SC-ModelRouter']") is not None
+                or any(fl.get("name") in ("AutoRoutingFlow", "OpenAIAutoRoutingFlow", "EmbeddingsFlow")
+                       for fl in ep.findall("./Flows/Flow"))
+            )
+            for _, ep in endpoints
+        )
+        if has_router_or_emb:
+            for label, ep in endpoints:
+                if ep.tag != "ProxyEndpoint":
+                    continue
+                for st in ep.findall("./PreFlow/Request/Step"):
+                    n = text(st, "Name")
+                    if n in policies and policies[n].tag == "KeyValueMapOperations":
+                        blob = ET.tostring(policies[n], encoding="unicode")
+                        if any(k in blob for k in ("model_rates_json", "kvm_key_model", "rate_shard_model", "rate-card")):
+                            warn(f"{label}: KVM '{n}' loads model pricing in PreFlow/Request before /auto or /v1/embeddings resolves the final model - "
+                                 f"move JS-PrepRateLookup + {n} to ProxyEndpoint/PostFlow/Request")
+
     if proxy_op_mode == "LLM" and not proxy_default_fmt and endpoints:
         known_hosts = ("api.openai.com", "aiplatform.googleapis.com", "generativelanguage.googleapis.com")
         for label, ep in endpoints:
@@ -765,7 +786,11 @@ def sse_checks(root_dir, policies, endpoints):
 
 
 def validate_product_dict(prod, label):
-    """Validate Apigee X API product rules (llmOperations cardinality, operationGroup alignment & least-privilege paths)."""
+    """Validate Apigee X API product rules (18-attribute limit, llmOperations cardinality, operationGroup alignment & least-privilege paths)."""
+    attrs = prod.get("attributes") or []
+    if len(attrs) > 18:
+        err(f"{label}: defines {len(attrs)} custom attributes - Apigee X enforces a hard limit of 18 attributes "
+            f"per API product; consolidate related knobs into a single JSON attribute (e.g. finops.policy)")
     llm_cfgs = (prod.get("llmOperationGroup") or {}).get("operationConfigs") or []
     for idx, cfg in enumerate(llm_cfgs):
         ops = cfg.get("llmOperations") or []

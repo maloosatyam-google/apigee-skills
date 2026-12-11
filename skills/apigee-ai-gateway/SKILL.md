@@ -55,8 +55,8 @@ python3 $SK/apigee-ai-gateway/scripts/scaffold_ai_gateway.py --out ./ai-gateway-
 python3 $SK/apigee-proxy-builder/scripts/validate_bundle.py ./ai-gateway-v1 --strict
 bash    $SK/apigee-proxy-builder/scripts/deploy_bundle.sh ./ai-gateway-v1 --org $ORG --env $ENV --sa $RUNTIME_SA
 
-# 3. Seed rate card (if --cost/--budget), apply product & app, then test buffered + SSE
-python3 $SK/apigee-proxy-lifecycle/scripts/apigee_ctl.py kvm-put ai-gateway-config rate-card - --env $ENV < ./ai-gateway-v1/rate_card.json
+# 3. Compile & hot-sync sharded KVM rate card (if --cost/--budget), apply product & app, then test buffered + SSE
+python3 $SK/apigee-ai-gateway/scripts/compile_rate_card.py --input ./ai-gateway-v1/rate_card.json --sync --org $ORG --env $ENV --kvm ai-gateway-config --prune
 python3 $SK/apigee-proxy-lifecycle/scripts/apigee_ctl.py product-apply ./ai-gateway-v1/api_product.json --env $ENV
 python3 $SK/apigee-proxy-lifecycle/scripts/apigee_ctl.py app-create dev@example.com ai-tester \
   --product "ai-gateway-v1 - Standard" --create-developer
@@ -77,25 +77,26 @@ python3 $SK/apigee-proxy-lifecycle/scripts/apigee_ctl.py app-create dev@example.
 | `--embeddings` / `--responses` | Dedicated `EmbeddingsFlow` (`/v1/embeddings` → Vertex `text-embedding-005`) and `ResponsesFlow` (`/v1/responses` → Chat Completions, supports `"model":"auto"`) |
 | `--auto-route [--router-model M] [--router-categories SPEC]` | Separate flows for Gemini `/models/auto:*` and OpenAI `"model":"auto"` (`/v1/chat/completions`, `/openai/deployments/auto/chat/completions`); dynamic categories via product `routing.categories` + `routing.category_descriptions` → `routing.model.<cat>` |
 | `--fallback-model M` / `--canary` | TargetEndpoint `<FaultRules>` 429/5xx failover (`routing.fallback_model`) and sticky weighted A/B splitting (`routing.canary.rules`) |
-| `--cost` / `--budget` | KVM rate card (`KVM-GetModelRates` in PreFlow) + `JS-CalculateCost` (uncached input, cached input, output + thinking) + SSE inline costing + `rate_card.json`; `--budget` adds `QC-EnforceBudgetLimit` + `RF-BudgetExceeded` (429) + `QC-DeductBudget` + 80% warning headers |
+| `--cost` / `--budget` | Pre-flattened **sharded KVM** pricing (`JS-PrepRateLookup` + `KVM-GetModelRates` in `PostFlow/Request` + shared `<IncludeURL>jsc://CostEngine.js</IncludeURL>` across buffered & SSE + dynamic regional Vertex routing + `rate_card.json` & compiled `rate_shards.json` + consolidated `finops.policy` product attribute); `--budget` adds `QC-EnforceBudgetLimit` + `RF-BudgetExceeded` (429) + `QC-DeductBudget` + 80% warning headers |
 | `--analytics` / `--trace-capture` | 8-collector `DC-ModelAnalytics` + `DC-FaultAnalytics` (`DefaultFaultRule`) and `TC-AIGatewayTrace` (Cloud Trace / OTel) |
 
 ## Architecture (Request Lifecycle)
 
 ```text
 Client ─▶ ProxyEndpoint /ai/v1
-  PreFlow   CORS → EV key/path → JS extract prompt/model/client_format/is_streaming → VerifyAPIKey
+  PreFlow   CORS → EV key/path → JS extract prompt/model/region/service_tier/is_streaming → VerifyAPIKey
             → refusals (--no-sse 501) → SUP → PTL → QC-EnforceBudgetLimit + RF-BudgetExceeded → strip auth
-            → KVM-GetModelRates / KVM-GetExternalProviderKeys → JS-CanarySplit → provider prep → SCL (non-SSE)
+            → KVM-GetExternalProviderKeys → JS-CanarySplit → provider prep → SCL (non-SSE)
   Flows     (miss only, FIRST match wins — ONE <Flow> per route):
             HealthProbe | ListModels | EmbeddingsFlow | ResponsesFlow | AutoRoutingFlow
             | OpenAIAutoRoutingFlow | AzureOpenAIAutoRoutingFlow | LLMTokenQuotaFlow
+  PostFlow/Req  JS-PrepRateLookup (final model, region, finops.policy) → KVM-GetModelRates (O(1) sharded lookup)
   Target    Separate buffered vs *-stream-target TargetEndpoints (+ FaultRules 429/5xx fallback on buffered):
-            ├─ Buffered PostFlow: EV usage (incl. cached & thoughts) → JS-CalculateCost → QC-DeductBudget
-            │                     → JS-BudgetStatus → LTQ CountOnly → SCP → SMR → DC → JS-FormatResponses → TC → AM headers
+            ├─ Buffered PostFlow: EV usage/trafficType/service_tier → [fallback shard refresh] → JS-CalculateCost (CostEngine.js)
+            │                     → QC-DeductBudget → JS-BudgetStatus → LTQ CountOnly → SCP → SMR → DC → JS-FormatResponses → TC → AM headers
             └─ SSE EventFlow (<= 4 policies, Response only):
-                 JS-StreamMetrics / JS-FormatClaudeStream (incl. inline cost) → SMR ContinuousScan → LTQ SSE → DC
-  PostClientFlow  ML-CloudLogging (tokens, cachedTokens, costUsd, streamState/Bytes/Events/Keepalives, llmResponseSource, fallback, canary, latency timestamps)
+                 JS-StreamMetrics / JS-FormatClaudeStream (CostEngine.js) → SMR ContinuousScan → LTQ SSE → DC
+  PostClientFlow  ML-CloudLogging (tokens, cachedTokens, costUsd, listCostUsd, region, serviceTier, billingMode, streamState/Bytes/Events/Keepalives, llmResponseSource, fallback, canary, latency timestamps)
   DefaultFaultRule (AlwaysEnforce)  DC-FaultAnalytics
 ```
 
@@ -107,11 +108,11 @@ Client ─▶ ProxyEndpoint /ai/v1
 2. **One conditional `<Flow>` per distinct route/endpoint:** When adding custom or tiered routes (e.g. `/low`, `/medium`, `/high`), always create **separate `<Flow>` blocks** (`RouteLow`, `RouteMedium`, `RouteHigh`), never one combined `<Flow>` with `or` / `JavaRegex` alternation or path-branching `<Step>` conditions. Order specific flows before `LLMTokenQuotaFlow` and include `LTQ-TokenEnforce` in each flow when token quotas are enabled.
 3. **Dynamic auto-routing & OpenAI calls:** Never hardcode routing categories or model maps in the proxy — read `routing.categories`, `routing.category_descriptions`, `routing.fallback_category`, and `routing.model.<cat>` from API product attributes. Preserve `flow.quota_model = "auto"` and keep OpenAI→Gemini on `target_provider="openai"` (switching OpenAI→Claude to `anthropic` with `convert_claude_to_openai_resp="true"`).
 4. **Model Armor, Semantic Cache & Token Quotas:** Place `SanitizeUserPrompt` after `VerifyAPIKey` using provider-agnostic `flow.userPrompt` (Model Armor policies forward `MA-Client-Correlation-Id` in `1-18-0-apigee-9+`). Keep identical `Identifier`, `LLMModelSource` (`flow.quota_model`), and `SharedName` across `LTQ-TokenEnforce`, `LTQ-TokenCount`, and `LTQ-TokenCountSSE`; `1-18-0-apigee-8+` auto-excludes `SemanticCacheLookup` hits from `LLMTokenQuota` and `ai_llm_response_token_count` (keep `flow.cached != "true"` guard too). `SemanticCacheLookup`/`Populate` support a configurable composite `CacheKey` (`1-18-0-apigee-11+`) to partition across tenants, users, and models, and missing caches now fall through as cache misses.
-5. **Cost Calculation (Input, Cached Input & Output + Thinking):**
-   - Single rate card in an environment KVM (`{"<model>":{"input":0.50,"cachedInput":0.05,"output":3.00},"default":{...}}` USD / 1M tokens — verify live IDs/prices via [provider_docs_and_pricing.md](references/provider_docs_and_pricing.md)). Never hardcode rates or duplicate in a `PropertySet`; missing/malformed KVM sets `flow.cost_source="unavailable: ..."` and leaves cost unset.
-   - Clamp `cached = min(max(0, cached), prompt)`, fold thinking tokens into output (`out = candidates + thoughts`), and bill `((prompt - cached) * input + cached * cachedInput + out * output) / 1_000_000`.
-   - **Provider normalization:** Gemini `promptTokenCount` includes `cachedContentTokenCount`; OpenAI `prompt_tokens` includes `prompt_tokens_details.cached_tokens`; **Anthropic `input_tokens` is uncached only**, so set `prompt = input_tokens + cache_read_input_tokens + cache_creation_input_tokens` and `cached = cache_read_input_tokens`.
-   - Semantic-cache hits cost exact `0.000000` USD / `0` micros; real non-zero calls floor at `1` micro-dollar. Load `KVM-GetModelRates` in `PreFlow` so SSE `<EventFlow>` JS can price streams without exceeding the 4-policy limit.
+5. **Sharded KVM 10-Parameter Cost Calculation & Regional Routing:**
+   - **Pre-flattened sharded KVM (avoids Apigee X's 10 KB entry limit, ~5× faster):** Compile canonical `rate_card.json` via [`compile_rate_card.py`](scripts/compile_rate_card.py) into `<2 KB` shards (`rate__defaults`, `provider__<p>`, `model__<m>`) so the 99% home-provider hit path runs **one ~250 B `JSON.parse()`** via shared `<IncludeURL>jsc://CostEngine.js</IncludeURL>` (loaded ONLY in response/SSE scripts, never in request-phase `JS-PrepRateLookup`).
+   - **Load in `PostFlow/Request` (not `PreFlow`):** Place `JS-PrepRateLookup` + `KVM-GetModelRates` in `ProxyEndpoint <PostFlow><Request>` so `/auto`, canary, and `/v1/embeddings` have already resolved the final model & region while still populating shards before `<TargetEndpoint>` (for SSE `<EventFlow>`). Re-run both in `<PostFlow><Response>` when `flow.fallback_used = "true"`.
+   - **10 composable dimensions & official telemetry:** Uncached text, cache-read, explicit `5m` (`1.25x`) / `1h` (`2.0x`) cache writes (Anthropic/Bedrock only; Vertex/OpenAI/Mistral/xAI implicit caching has **no** write surcharge), multimodal `AUDIO`/`IMAGE` in/out, output + reasoning/thinking (additive Vertex vs. inclusive OpenAI 1P), `contextTiers[]` (`gtTokens` `>200k` Gemini/Claude & `gteTokens` `>=200k` xAI), regional multipliers (`1.1x` Vertex single-region, Bedrock `global.` `0.9x`, Azure `x-ms-region`, cross-cloud `provider__*` fallback), service tiers (`priority` `1.8x` Vertex / `2.0x` OpenAI & xAI, `flex` `0.5x`), off-peak UTC windows (DeepSeek Mon–Fri peak vs. `0.5x` off-peak/weekends), and web-search/grounding fees.
+   - **Authoritative provider telemetry & product `finops.policy`:** Preserve upstream `X-Vertex-AI-LLM-Request-Type` / `X-Vertex-AI-LLM-Shared-Request-Type` and reconcile from `usageMetadata.trafficType` (`PROVISIONED_THROUGHPUT` → PTU, `ON_DEMAND` → `1.0x` even if Priority was requested), OpenAI `$.service_tier`, and Azure `x-ms-region`. Consolidate product FinOps knobs into one JSON attribute `finops.policy` (`billingMode`, `discountMultiplier`, `region`, `allowRegionOverride`) to stay under Apigee X's **18-attribute API Product limit**. Semantic-cache hits & `ptu` cost exact `0.000000` USD (`0` micros; `ptu` preserves `flow.list_cost_usd` for ROI). Missing shards leave cost unset (`unavailable: ...`). Verify live prices via [provider_docs_and_pricing.md](references/provider_docs_and_pricing.md).
 6. **SSE Streaming (`<EventFlow content-type="text/event-stream">`):**
    - Always separate buffered vs. `-stream-target` `TargetEndpoint`s (`response.streaming.enabled=true`, `300000` ms timeouts, Cloud LB `timeout_sec >= 300`). Force `?alt=sse` on Vertex Gemini, `"stream": true` on Claude `:streamRawPredict`, and `"stream_options": {"include_usage": true}` on OpenAI SSE.
    - Max **4 policies** in `<EventFlow><Response>` (only `DataCapture`, `Javascript`, `LLMTokenQuota`, `MessageLogging`, `PublishMessage`, `RaiseFault`, `SanitizeModelResponse`), plus optional `<KeepAlive interval="N">` and `<ErrorEvent>` (`1-18-0-apigee-11+`). Read `response.event.current.data` (`response.content` is empty). Log `response.event.stream.state` (`COMPLETE`/`UPSTREAM_ABORT`/`DOWNSTREAM_ABORT`/`TIMEOUT`), `response.event.stream.content.length`, `response.event.processed.count`, and `response.event.stream.keepalive.count` in `PostClientFlow` `MessageLogging`.
