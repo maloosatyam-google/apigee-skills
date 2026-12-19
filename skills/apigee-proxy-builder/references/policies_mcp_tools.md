@@ -6,7 +6,7 @@ limits and audit logging. The pattern comes from production MCP proxies.
 
 ## 0. Root `<APIProxy>` Manifest: `<ProxyOperationMode>MCP</ProxyOperationMode>`
 
-Declare `<ProxyOperationMode>MCP</ProxyOperationMode>` on `<APIProxy>` (`1-18-0-apigee-8+`, Nov 2026): Apigee automatically recognizes the proxy as an MCP proxy regardless of its basepath and formats gateway responses as JSON-RPC 2.0 envelopes.
+Declare `<ProxyOperationMode>MCP</ProxyOperationMode>` on `<APIProxy>` (`1-18-0-apigee-8+`, Nov 2026): Apigee automatically recognizes the proxy as an MCP proxy regardless of its basepath and formats gateway responses as JSON-RPC 2.0 envelopes. As of `1-18-0-apigee-13` (Dec 2026), Apigee X supports **multiple MCP servers on a single hostname** at distinct custom basepaths via dedicated `<ProxyOperationMode>MCP</ProxyOperationMode>` proxies (Apigee hybrid remains single-server at `/mcp`).
 
 ```xml
 <APIProxy revision="1" name="banking-mcp">

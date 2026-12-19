@@ -54,6 +54,8 @@ The client calls `POST /ai/v1/models/{model}:generateContent`.
 
 ## 3. Auto routing (`/models/auto` & OpenAI `"model": "auto"`) with dynamic categories
 
+> **Native zero-JS alternative (`DecisionCallout`, Apigee X `1-18-0-apigee-12+` Preview):** When routing categories are fixed per proxy revision and you want calibrated confidence scores (`<MinimumConfidence>`), built-in per-MP caching (`<ExpirySettings>`), and zero JavaScript, attach a **`DecisionCallout`** (`type="choice"`, `<Endpoint>projects/{PROJECT}/locations/global/models/gemini-decision-2</Endpoint>`) and branch on `DecisionCallout.<name>.<qid>.result` (see [`policies_ai_gateway.md`](../../apigee-proxy-builder/references/policies_ai_gateway.md#9-decisioncallout-ai-decision--preview-1-18-0-apigee-12)). Use the `SC-ModelRouter` + `JS-AutoRouting` pattern below when categories must be customizable per API product at runtime without redeploying, or when running on hybrid / regional / Data Residency orgs.
+
 ```text
 /models/auto:*  OR  POST /v1/chat/completions {"model":"auto"}  OR  /openai/deployments/auto/chat/completions
   ─▶ (cache miss, one <Flow> per route) LTQ enforce (flow.quota_model = "auto")

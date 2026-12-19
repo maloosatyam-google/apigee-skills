@@ -531,6 +531,7 @@ Validates XML payloads against structural constraints to prevent XML-based attac
 ## OASValidation
 
 Validates requests and responses against an **OpenAPI 3.0 or 3.1** (`1-18-0-apigee-11+`, Dec 2026) specification bundled with the proxy. Compiled specs are shared by content hash in runtime (`1-18-0-apigee-9+`).
+- **OpenAPI 3.1 upload validation (`1-18-0-apigee-13`, Dec 2026):** Apigee validates OpenAPI 3.1 specs when uploading a proxy/shared-flow bundle — both `ERROR` and `WARNING` findings reject upload with HTTP 400 (`RESOURCE_FILE_VALIDATION_FAILED`). Pass `?treatResourceFileValidationErrorsAsWarnings=true` to save findings non-blockingly (`resourceFileValidationErrors`). Size limits: YAML `3 MiB`, JSON `15 MiB`.
 
 ### Basic Usage
 ```xml
@@ -568,11 +569,13 @@ Validates requests and responses against an **OpenAPI 3.0 or 3.1** (`1-18-0-apig
 
 **Important:** Body validation only applies to `application/json` content. Non-JSON bodies pass validation automatically without being checked.
 
-### Runtime Security & Egress Notes (`1-18-0-apigee-9` – `1-18-0-apigee-11`)
+### Runtime Security & Egress Notes (`1-18-0-apigee-9` – `1-18-0-apigee-13`)
 - **Kubernetes egress block:** Message Processors block outbound HTTP from `TargetEndpoint`, `ServiceCallout`, and JavaScript `httpClient` to `cluster.local` hostnames (including short service names resolved via pod DNS search domains).
-- **TLS & JWKS hardening:** `TargetServer <SSLInfo><CommonName>` is enforced on forward-proxy `CONNECT` tunnels; JWKS HTTPS fetches fail closed on TLS errors by default.
+- **TLS, PQC & JWKS hardening:** `TargetServer <SSLInfo><CommonName>` is enforced on forward-proxy `CONNECT` tunnels; JWKS HTTPS fetches fail closed on TLS errors by default; `1-18-0-apigee-12+` adds opt-in post-quantum outbound TLS 1.3 key exchange `X25519MLKEM768` (`HTTPClient.outbound.tls.pqc.enabled=true`, per-target `allow.pqc.key.exchange=false`, variable `actualTargetTlsKeyExchange`).
+- **LoadBalancer per-server `<Path>` (`1-18-0-apigee-12+`):** Each `<Server>` inside `<HTTPTargetConnection><LoadBalancer>` accepts an optional `<Path>` prefix (exposed in `loadbalancing.pathprefix`) so one `TargetEndpoint` can load balance/fail over across backends with different URL path prefixes.
 - **`GenerateJWT` / `GenerateJWS`:** Setting `b64` in `<AdditionalHeaders>` is rejected (`1-18-0-apigee-7+`; use `<UnencodedPayload>` in `GenerateJWS`); unset `AdditionalHeaders` variables with `<IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>` no longer fail (`1-18-0-apigee-11+`).
-- **Observability & Tracing:** Envoy `ext_proc` spans continue inbound W3C/B3 trace context (`processing_mode` analytics dimension distinguishes standard proxy vs. extension-processor traffic); the **Apigee API Health & Availability** dashboard is GA in Cloud Monitoring (Traffic RPS, 5xx Error Rate, p95 Latency, filterable by `project_id`, `location`, `proxy_name`).
+- **Observability & Tracing:** Envoy `ext_proc` spans continue inbound W3C/B3 trace context (`processing_mode` analytics dimension); with OTel span semantics, each SSE `<EventFlow>` pass emits a `gcp.apigee.event_flow.response` span (`1-18-0-apigee-12+`); API hub **Insights** (`/apigee/api-hub/insights`, renamed from API insights) reports Semantic Cache & Model Armor metrics on the **AI performance** tab and MCP metrics on **Tool performance**; Cloud Monitoring's **Apigee API Health & Availability** dashboard is GA.
+- **Auth Manager (coming soon, Dec 2026):** Centralized org-level auth providers + `AuthMediation` policy for verifying incoming tokens and obtaining backend credentials without custom per-proxy token logic.
 
 ## GraphQL Policy
 

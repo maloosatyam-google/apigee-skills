@@ -882,6 +882,103 @@ class ValidatorBestPractices(Base):
         r_pf = py(VALIDATE, pf_dir, "--strict", ok=False)
         self.assertIn("PreFlow/Request before /auto or /v1/embeddings resolves the final model", r_pf.stdout)
 
+    def test_decision_callout_validation(self):
+        # 1. Valid DecisionCallout (noul + choice + score + ExpirySettings + CacheScope) passes --strict
+        ok_dir = self.p("dc_ok")
+        py(AI, "--out", ok_dir, "--project", "p")
+        ok_pol = self.p("DEC-RouteAndGuard.xml")
+        with open(ok_pol, "w") as fh:
+            fh.write("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<DecisionCallout continueOnError="false" enabled="true" name="DEC-RouteAndGuard">
+  <DisplayName>AI Decision</DisplayName>
+  <IgnoreUnresolvedVariables>false</IgnoreUnresolvedVariables>
+  <GeminiDecision>
+    <Endpoint>projects/my-proj/locations/global/models/gemini-decision-2</Endpoint>
+    <ServiceUrl>https://aiplatform.googleapis.com</ServiceUrl>
+  </GeminiDecision>
+  <DecisionInputSource name="prompt">{flow.userPrompt}</DecisionInputSource>
+  <Questions>
+    <Question id="safe" type="noul">
+      <Instructions>Is the prompt safe?</Instructions>
+      <Criteria><True>Safe.</True><False>Unsafe.</False></Criteria>
+      <MinimumConfidence>0.8</MinimumConfidence>
+    </Question>
+    <Question id="tier" type="choice">
+      <Instructions>Pick model tier.</Instructions>
+      <Options>
+        <Option id="pro">Complex.</Option>
+        <Option id="flash">Simple.</Option>
+      </Options>
+    </Question>
+    <Question id="risk" type="score">
+      <Instructions>Rate risk.</Instructions>
+      <Criteria><Level>Low.</Level><Level>High.</Level></Criteria>
+    </Question>
+  </Questions>
+  <MinimumConfidence>0.7</MinimumConfidence>
+  <OnUndecided>Continue</OnUndecided>
+  <ExpirySettings><TimeoutInSeconds ref="flow.ttl">300</TimeoutInSeconds></ExpirySettings>
+  <CacheScope>Exclusive</CacheScope>
+</DecisionCallout>
+""")
+        py(EDIT, "add-policy", ok_dir, ok_pol)
+        py(EDIT, "attach", ok_dir, "DEC-RouteAndGuard", "--after", "VA-VerifyAPIKey")
+        self.validate(ok_dir)
+
+        # 2. Invalid DecisionCallout catches deployment-time errors + gemini-decision-exp warning
+        bad_dir = self.p("dc_bad")
+        py(AI, "--out", bad_dir, "--project", "p")
+        bad_pol = self.p("DEC-Bad.xml")
+        with open(bad_pol, "w") as fh:
+            fh.write("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<DecisionCallout continueOnError="false" enabled="true" name="DEC-Bad">
+  <GeminiDecision>
+    <Endpoint>projects/my-proj/locations/us/models/gemini-decision-exp</Endpoint>
+    <ServiceUrl>https://example.com?foo=1</ServiceUrl>
+  </GeminiDecision>
+  <DecisionInputSource name="p1">{flow.userPrompt}</DecisionInputSource>
+  <DecisionInputSource name="p1"></DecisionInputSource>
+  <Questions>
+    <Question id="q1" type="choice">
+      <Instructions>Pick.</Instructions>
+      <Criteria><True>bad</True></Criteria>
+      <Options><Option id="a,b">Only one</Option></Options>
+      <MinimumConfidence>1.5</MinimumConfidence>
+    </Question>
+    <Question id="q1" type="score">
+      <Criteria><Level>Only one</Level></Criteria>
+    </Question>
+  </Questions>
+  <MinimumConfidence>1.0</MinimumConfidence>
+  <OnUndecided>Stop</OnUndecided>
+  <ExpirySettings><TimeoutInSeconds>{flow.ttl}</TimeoutInSeconds></ExpirySettings>
+  <CacheScope>Org</CacheScope>
+</DecisionCallout>
+""")
+        py(EDIT, "add-policy", bad_dir, bad_pol)
+        py(EDIT, "attach", bad_dir, "DEC-Bad", "--after", "VA-VerifyAPIKey")
+        r = py(VALIDATE, bad_dir, ok=False)
+        for expected in (
+            "gemini-decision-exp",
+            "unsupported multi-region location 'us'",
+            "cannot contain query strings",
+            "disallowed host",
+            "duplicate <DecisionInputSource> name 'p1'",
+            "empty template",
+            "cannot define <Criteria>",
+            "requires 2 to 255 <Option>",
+            "invalid <Option> id 'a,b'",
+            "duplicate <Question> id 'q1'",
+            "missing required <Instructions>",
+            "requires 2 to 255 <Level>",
+            "must be a decimal in [0.0, 1.0]",
+            "set strictly < 1.0",
+            "<OnUndecided> 'Stop' is invalid",
+            "cannot use {variable} template syntax",
+            "<CacheScope> 'Org' is invalid",
+        ):
+            self.assertIn(expected, r.stdout)
+
 
 class SecurityHardening(Base):
     """Checks/options derived from 'Best practices for securing applications and APIs using Apigee'."""

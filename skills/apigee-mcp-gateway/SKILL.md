@@ -76,7 +76,7 @@ Point an agent at it, for example in Gemini CLI `settings.json`:
 `"mcpServers": {"orders": {"httpUrl": "https://HOST/orders/mcp", "headers": {"x-apikey": "$SUPPORT_KEY"}}}`.
 
 ## 1. Native MCP proxy mode & per-tool authorization
-- Declare **`<ProxyOperationMode>MCP</ProxyOperationMode>`** on `<APIProxy>` (`1-18-0-apigee-8+`, emitted by `scaffold_mcp_proxy.py`): Apigee recognizes the proxy as an MCP proxy regardless of its basepath and formats gateway responses as JSON-RPC 2.0 envelopes.
+- Declare **`<ProxyOperationMode>MCP</ProxyOperationMode>`** on `<APIProxy>` (`1-18-0-apigee-8+`, emitted by `scaffold_mcp_proxy.py`): Apigee recognizes the proxy as an MCP proxy regardless of its basepath and formats gateway responses as JSON-RPC 2.0 envelopes. As of `1-18-0-apigee-13` (Dec 2026), Apigee X supports **multiple MCP servers on a single hostname**, each at its own custom basepath via a dedicated `<ProxyOperationMode>MCP</ProxyOperationMode>` proxy (Apigee hybrid remains single-server at `/mcp`).
 - `ParsePayload` (`<PayloadType>JSON-RPC-2.0</PayloadType><Protocol>MCP</Protocol>`) sets
   `parsepayload.PP-MCP.operation` = `tools/call/<tool>` or `tools/list`, plus `json-rpc.request.method/id/params.*`. As of `1-18-0-apigee-11`, `ParsePayload` also accepts `server/discover` and `notifications/roots/list_changed`.
 - API products use **`payloadOperationGroup`** with operations `tools/list` and `tools/call/<tool>`, each with its own quota.
@@ -106,6 +106,8 @@ retry or claim success. Mark the refusal with a custom header (`x-gateway-limit`
 
 For limits in a **REST** proxy behind an MCP server that forwards the caller's key, use `AccessEntity`
 (app by `consumerkey`) to read the key's products, and keep thresholds in a KVM. Fail closed if the key is unknown.
+
+For **semantic risk & prompt-injection guardrails** on free-text MCP tool arguments (in addition to deterministic numeric/schema limits), Apigee X `1-18-0-apigee-12+` (Preview) offers **`DecisionCallout`** (`<DecisionInputSource name="tool_args">` with `noul` + `score` questions; keep `continueOnError="false"` and `<IgnoreUnresolvedVariables>false</IgnoreUnresolvedVariables>`, see [`policies_ai_gateway.md`](../apigee-proxy-builder/references/policies_ai_gateway.md#9-decisioncallout-ai-decision--preview-1-18-0-apigee-12)).
 
 ## 4. Generated MCP servers (Apigee API hub)
 Apigee can expose any OpenAPI-described proxy as an MCP server (tools generated from operations). Apply the same

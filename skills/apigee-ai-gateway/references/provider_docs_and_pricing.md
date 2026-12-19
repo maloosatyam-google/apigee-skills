@@ -29,6 +29,7 @@ Consult these official provider documentation links whenever you:
 - [`LLMTokenQuota` policy](https://cloud.google.com/apigee/docs/api-platform/reference/policies/llm-token-quota-policy)
 - [`PromptTokenLimit` policy](https://cloud.google.com/apigee/docs/api-platform/reference/policies/prompt-token-limit-policy)
 - [`SanitizeUserPrompt` (Model Armor) policy](https://cloud.google.com/apigee/docs/api-platform/reference/policies/sanitize-user-prompt-policy)
+- [`DecisionCallout` (AI Decision) policy (Preview)](https://docs.cloud.google.com/apigee/docs/api-platform/reference/policies/decision-callout-policy)
 - [`SemanticCacheLookup`](https://cloud.google.com/apigee/docs/api-platform/reference/policies/semantic-cache-lookup-policy) & [`SemanticCachePopulate`](https://cloud.google.com/apigee/docs/api-platform/reference/policies/semantic-cache-populate-policy)
 - [Server-Sent Events (`<EventFlow>`)](https://cloud.google.com/apigee/docs/api-platform/develop/server-sent-events)
 - [API Proxy Configuration Reference](https://cloud.google.com/apigee/docs/api-platform/reference/api-proxy-configuration-reference)

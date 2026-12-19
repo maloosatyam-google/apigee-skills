@@ -578,6 +578,136 @@ def ai_checks(policies, conditions, proxy_op_mode=None, proxy_default_fmt=None, 
         if el.find("./SimilaritySearch/VertexAI/URL") is None:
             err(f"SemanticCachePopulate '{n}' needs <SimilaritySearch><VertexAI><URL> (…:upsertDatapoints)")
 
+    dc_id_re = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+    dc_host_re = re.compile(r"^https://(aiplatform\.googleapis\.com|[a-z][a-z0-9]*(-[a-z0-9]+)+-aiplatform\.googleapis\.com|aiplatform\.[a-z][a-z0-9]*(-[a-z0-9]+)+\.rep\.googleapis\.com)(/|$)")
+    valid_qtypes = {"noul", "choice", "score"}
+    valid_scopes = {"Exclusive", "Proxy", "Target", "Global"}
+    for n, el in by_type.get("DecisionCallout", []):
+        gd = el.find("GeminiDecision")
+        ep_val = text(gd, "Endpoint") if gd is not None else None
+        if gd is None or not ep_val:
+            err(f"DecisionCallout '{n}' is missing required <GeminiDecision><Endpoint>")
+        else:
+            if "gemini-decision-exp" in ep_val:
+                warn(f"DecisionCallout '{n}' <Endpoint> references allowlist-only 'gemini-decision-exp' - "
+                     f"specify 'gemini-decision-2' explicitly during Preview")
+            loc_m = re.search(r"/locations/([^/{}\s]+)", ep_val)
+            if loc_m:
+                loc = loc_m.group(1)
+                if loc != "global" and not re.match(r"^[a-z][a-z0-9]*(-[a-z0-9]+)+$", loc):
+                    err(f"DecisionCallout '{n}' <Endpoint> uses unsupported multi-region location '{loc}' "
+                        f"(use literal 'locations/global' during Preview; non-global locations must be hyphenated)")
+            if ep_val.startswith("https://") and "{" not in ep_val.split("/", 3)[2] and not dc_host_re.match(ep_val):
+                err(f"DecisionCallout '{n}' <Endpoint> targets disallowed host '{ep_val}' "
+                    f"(only HTTPS Gemini platform aiplatform.googleapis.com hosts are permitted)")
+        surl = text(gd, "ServiceUrl") if gd is not None else None
+        if surl:
+            if "?" in surl or "#" in surl:
+                err(f"DecisionCallout '{n}' <ServiceUrl> cannot contain query strings (?) or fragments (#)")
+            if "{" not in surl and not dc_host_re.match(surl):
+                err(f"DecisionCallout '{n}' <ServiceUrl> targets disallowed host '{surl}'")
+
+        inputs = el.findall("DecisionInputSource")
+        if len(inputs) > 8:
+            err(f"DecisionCallout '{n}' configures {len(inputs)} <DecisionInputSource> elements (maximum is 8)")
+        if inputs:
+            has_named = any(inp.get("name") is not None for inp in inputs)
+            if len(inputs) > 1 or has_named:
+                seen_in = set()
+                for inp in inputs:
+                    iname = (inp.get("name") or "").strip()
+                    if not iname or not dc_id_re.match(iname):
+                        err(f"DecisionCallout '{n}' <DecisionInputSource> name '{iname}' must match [A-Za-z0-9_-]{{1,64}}")
+                    elif iname in seen_in:
+                        err(f"DecisionCallout '{n}' has duplicate <DecisionInputSource> name '{iname}'")
+                    seen_in.add(iname)
+                    if not (inp.text or "").strip():
+                        err(f"DecisionCallout '{n}' named <DecisionInputSource name='{iname}'> has an empty template")
+
+        def check_min_conf(val, ctx_label):
+            if val is None or val.startswith("{"):
+                return
+            try:
+                f = float(val)
+                if not (0.0 <= f <= 1.0):
+                    raise ValueError
+                if f == 1.0:
+                    warn(f"DecisionCallout '{n}' {ctx_label} <MinimumConfidence> is 1.0 - "
+                         f"set strictly < 1.0 so high-confidence predictions are not marked undecided")
+            except ValueError:
+                err(f"DecisionCallout '{n}' {ctx_label} <MinimumConfidence> '{val}' must be a decimal in [0.0, 1.0]")
+
+        check_min_conf(text(el, "MinimumConfidence"), "policy")
+        on_und = text(el, "OnUndecided")
+        if on_und and on_und not in ("Continue", "Fault"):
+            err(f"DecisionCallout '{n}' <OnUndecided> '{on_und}' is invalid (must be 'Continue' or 'Fault')")
+
+        exp_el = el.find("ExpirySettings")
+        if exp_el is not None:
+            tis_el = exp_el.find("TimeoutInSeconds")
+            if tis_el is not None:
+                tis_txt = (tis_el.text or "").strip()
+                if "{" in tis_txt:
+                    err(f"DecisionCallout '{n}' <TimeoutInSeconds> cannot use {{variable}} template syntax - use ref=\"...\"")
+                elif tis_txt:
+                    try:
+                        ti = int(tis_txt)
+                        if not (0 <= ti <= 2592000):
+                            raise ValueError
+                    except ValueError:
+                        err(f"DecisionCallout '{n}' <TimeoutInSeconds> '{tis_txt}' must be an integer between 0 and 2592000")
+        cscope = text(el, "CacheScope")
+        if cscope and cscope not in valid_scopes:
+            err(f"DecisionCallout '{n}' <CacheScope> '{cscope}' is invalid (allowed: {', '.join(sorted(valid_scopes))})")
+
+        qs_el = el.find("Questions")
+        q_list = qs_el.findall("Question") if qs_el is not None else []
+        if not q_list:
+            err(f"DecisionCallout '{n}' is missing required <Questions> with at least 1 <Question>")
+        elif len(q_list) > 100:
+            err(f"DecisionCallout '{n}' defines {len(q_list)} <Question> elements (maximum is 100)")
+        seen_qids = set()
+        for q in q_list:
+            qid = (q.get("id") or "").strip()
+            qtype = (q.get("type") or "").strip()
+            if not qid or not dc_id_re.match(qid):
+                err(f"DecisionCallout '{n}' <Question> id '{qid}' must match [A-Za-z0-9_-]{{1,64}}")
+            elif qid in seen_qids:
+                err(f"DecisionCallout '{n}' has duplicate <Question> id '{qid}'")
+            seen_qids.add(qid)
+            if qtype not in valid_qtypes:
+                err(f"DecisionCallout '{n}' <Question id='{qid}'> has invalid type '{qtype}' (allowed: choice, noul, score)")
+            if not text(q, "Instructions"):
+                err(f"DecisionCallout '{n}' <Question id='{qid}'> is missing required <Instructions>")
+            check_min_conf(text(q, "MinimumConfidence"), f"question '{qid}'")
+            opts_el = q.find("Options")
+            crit_el = q.find("Criteria")
+            if qtype == "noul":
+                if opts_el is not None or (crit_el is not None and crit_el.find("Level") is not None):
+                    err(f"DecisionCallout '{n}' noul question '{qid}' cannot define <Options> or <Level>")
+            elif qtype == "choice":
+                if crit_el is not None:
+                    err(f"DecisionCallout '{n}' choice question '{qid}' cannot define <Criteria>")
+                opts = opts_el.findall("Option") if opts_el is not None else []
+                if not (2 <= len(opts) <= 255):
+                    err(f"DecisionCallout '{n}' choice question '{qid}' requires 2 to 255 <Option> elements (found {len(opts)})")
+                seen_oids = set()
+                for opt in opts:
+                    oid = (opt.get("id") or "").strip()
+                    if not oid or "," in oid or len(oid) > 128:
+                        err(f"DecisionCallout '{n}' choice question '{qid}' has invalid <Option> id '{oid}'")
+                    elif oid.lower() in seen_oids:
+                        err(f"DecisionCallout '{n}' choice question '{qid}' has duplicate <Option> id '{oid}'")
+                    seen_oids.add(oid.lower())
+            elif qtype == "score":
+                if opts_el is not None or (crit_el is not None and (crit_el.find("True") is not None or crit_el.find("False") is not None)):
+                    err(f"DecisionCallout '{n}' score question '{qid}' cannot define <Options>, <True>, or <False>")
+                levels = crit_el.findall("Level") if crit_el is not None else []
+                if not (2 <= len(levels) <= 255):
+                    err(f"DecisionCallout '{n}' score question '{qid}' requires 2 to 255 <Level> elements in <Criteria> (found {len(levels)})")
+                elif any(not (lv.text or "").strip() for lv in levels):
+                    err(f"DecisionCallout '{n}' score question '{qid}' has an empty <Level> element")
+
     for tag in ("GenerateJWT", "GenerateJWS"):
         for n, el in by_type.get(tag, []):
             for hdr in el.findall("./AdditionalHeaders/Header"):
