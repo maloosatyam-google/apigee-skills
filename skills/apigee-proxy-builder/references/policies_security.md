@@ -227,9 +227,9 @@ Accept tokens from external OAuth providers (Okta, Auth0, custom):
 - `<StoreToken>true</StoreToken>`: persist the external token in Apigee's token store
 - Validate the external token yourself (e.g., via ServiceCallout) BEFORE this policy
 
-### GetOAuthV2Info and SetOAuthV2Info
+### GetOAuthV2Info, SetOAuthV2Info, DeleteOAuthV2Info, and RevokeOAuthV2
 
-Retrieve or update token metadata at runtime:
+Retrieve, update, delete, or bulk-revoke OAuth 2.0 tokens at runtime:
 ```xml
 <!-- Get token info (read custom attributes) -->
 <GetOAuthV2Info name="GetTokenInfo">
@@ -243,7 +243,20 @@ Retrieve or update token metadata at runtime:
     <Attribute name="last_accessed" display="false">{system.timestamp}</Attribute>
   </Attributes>
 </SetOAuthV2Info>
+
+<!-- Delete a single token or authorization code from the token store -->
+<DeleteOAuthV2Info name="DeleteTokenInfo">
+  <AccessToken ref="request.formparam.token"/>
+</DeleteOAuthV2Info>
+
+<!-- Bulk-revoke all tokens for a specific end user and/or app (e.g. account compromise / global logout) -->
+<RevokeOAuthV2 name="RevokeUserTokens">
+  <EndUserId ref="custom.userId"/>
+  <AppId ref="custom.appId"/>
+</RevokeOAuthV2>
 ```
+- `DeleteOAuthV2Info` removes a single `<AccessToken>`, `<RefreshToken>`, or `<AuthorizationCode>` from Apigee's token store.
+- `RevokeOAuthV2` revokes all opaque tokens issued for a given `<EndUserId>` and/or `<AppId>` without needing the individual token values (requires `EndUserId` to have been stored on token generation).
 
 ### Auto-populated Variables
 
@@ -374,15 +387,19 @@ Auto-populated variables after verification: `jwt.{policy-name}.decoded.claim.{n
 
 `<TimeAllowance>` adds a grace period (in seconds) for exp/nbf validation (e.g., `<TimeAllowance>60s</TimeAllowance>` allows 60s clock skew). When using `<JWKS uri="..."/>`, Apigee caches the JWKS for 300 seconds and, as of `1-18-0-apigee-6` (Oct 2026), refreshes the JWKS synchronously upon cache TTL expiration so IdP key rotation does not cause a transient `steps.jwt.NoMatchingPublicKey` fault. `VerifyJWT` also strictly rejects JWT headers containing `"b64": false` (`steps.jwt.InvalidToken` per RFC 7797 §7; for RFC 7797 unencoded payloads use `GenerateJWS`/`VerifyJWS` with `<UnencodedPayload>`).
 
-### DecodeJWT
+### DecodeJWT and DecodeJWS
 
 ```xml
 <DecodeJWT name="JWT-Decode">
   <Source>request.header.Authorization</Source>
 </DecodeJWT>
+
+<DecodeJWS name="JWS-Decode">
+  <Source>request.header.x-jws-signature</Source>
+</DecodeJWS>
 ```
 
-Decodes the JWT WITHOUT verifying the signature. Use this for pre-routing decisions (such as reading the `iss` claim to select an upstream) and then verify the full token later in the flow with VerifyJWT.
+Both decode WITHOUT verifying the signature (`DecodeJWT` populates `jwt.{policy-name}.decoded.*`; `DecodeJWS` populates `jws.{policy-name}.header.*` and `jws.{policy-name}.payload`). Use for pre-routing inspection (such as reading `iss` or `kid` to select an upstream key/JWKS) and always verify the signature afterward with `VerifyJWT` or `VerifyJWS`.
 
 ## HMAC Policy
 
@@ -403,6 +420,43 @@ Computes or verifies an HMAC (Hash-based Message Authentication Code) for messag
 When `<VerificationValue>` is provided, the policy computes the HMAC and compares it to the supplied value. A mismatch raises a fault. Omit `<VerificationValue>` to compute only and store the result in the output variable.
 
 Encoding attributes: `<SecretKey encoding="utf8|hex|base16|base64">`, `<Output encoding="hex|base16|base64|base64url">` (default: base64), `<VerificationValue encoding="hex|base16|base64|base64url">`. Encoding mismatch between signing and verification is a common source of silent failures.
+
+## SAMLAssertion Policies (`GenerateSAMLAssertion` & `ValidateSAMLAssertion`)
+
+Generate or validate signed SAML 2.0 XML assertions for enterprise federation. Both policies share the `<SAMLAssertion>` XML root tag, distinguished by `<GenerateSAMLAssertion>` vs `<ValidateSAMLAssertion>` policy types (`GenerateSAMLAssertion` signs using a keystore/alias via `<KeyStore>`; `ValidateSAMLAssertion` verifies the signature against a `<TrustStore>`):
+
+```xml
+<!-- ValidateSAMLAssertion -->
+<ValidateSAMLAssertion name="SAML-Validate" ignoreContentType="false">
+  <Source name="request">
+    <Namespaces>
+      <Namespace prefix="saml">urn:oasis:names:tc:SAML:2.0:assertion</Namespace>
+    </Namespaces>
+    <XPath>/saml:Assertion</XPath>
+  </Source>
+  <TrustStore>saml-truststore</TrustStore>
+  <RemoveAssertion>false</RemoveAssertion>
+</ValidateSAMLAssertion>
+
+<!-- GenerateSAMLAssertion -->
+<GenerateSAMLAssertion name="SAML-Generate" ignoreContentType="false">
+  <CanonicalizationAlgorithm/>
+  <Issuer>urn:apigee:issuer</Issuer>
+  <KeyStore>
+    <Name>saml-keystore</Name>
+    <Alias>signing-key</Alias>
+  </KeyStore>
+  <Subject>{custom.userEmail}</Subject>
+  <Template ignoreUnresolvedVariables="false"><![CDATA[<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"/>]]></Template>
+  <OutputVariable>
+    <Message name="request">
+      <Namespaces><Namespace prefix="saml">urn:oasis:names:tc:SAML:2.0:assertion</Namespace></Namespaces>
+      <XPath>/saml:Assertion</XPath>
+    </Message>
+    <FlowVariable>saml.assertion</FlowVariable>
+  </OutputVariable>
+</GenerateSAMLAssertion>
+```
 
 ## CORS Policy
 
@@ -481,6 +535,62 @@ Authorizes requests using Google Cloud IAM credentials. This policy verifies tha
   <Permission>apigee.apiproxies.invoke</Permission>
 </VerifyIAM>
 ```
+
+## AuthMediation Policy (Auth Manager — Coming Soon, Apigee X Only, Extensible)
+
+Connects an API proxy to a centralized org-level **Auth Manager** auth provider (`projects/{PROJECT}/locations/global/authProviders/{ID}`). Not available on Apigee hybrid.
+
+An `AuthMediation` policy MUST take **exactly one** of two mutually exclusive forms — a policy with both `<Ingress>` and `<Egress>`, or neither, fails at deployment. `AuthMediation` also rejects the `version` attribute and `<Description>`, `<Properties>`, and `<FaultRules>` child elements at deployment.
+
+### Form 1: Ingress (`ProxyEndpoint` Request Flow)
+Verifies the caller's token against an auth provider, resolves the matching API product, and sets read-only `identity.*` variables. Supports **1 to 10 `<Ingress>` rules** evaluated in document order plus an optional `<ProtectedResourceMetadata>` element (RFC 9728 OAuth 2.0 discovery, e.g. for MCP servers).
+
+```xml
+<AuthMediation continueOnError="false" enabled="true" name="AMED-VerifyCaller">
+  <Ingress name="partner">
+    <Condition>proxy.pathsuffix MatchesPath "/partner/*"</Condition>
+    <AuthProvider>projects/{PROJECT}/locations/global/authProviders/partner-idp</AuthProvider>
+    <Source>request.header.x-partner-token</Source>
+  </Ingress>
+  <Ingress name="corp">
+    <AuthProvider>projects/{PROJECT}/locations/global/authProviders/corp-okta</AuthProvider>
+    <RequiredScopes>orders.read orders.write</RequiredScopes>
+    <ExpectedAudiences>https://api.example.com/v1/orders</ExpectedAudiences>
+  </Ingress>
+  <ProtectedResourceMetadata enabled="true">
+    <!-- Optional: set <Resource> when BasePath uses a wildcard or non-443 port -->
+    <ResourceName>Orders MCP Server</ResourceName>
+    <ScopesSupported>
+      <Scope>orders.read</Scope>
+      <Scope>orders.write</Scope>
+    </ScopesSupported>
+  </ProtectedResourceMetadata>
+</AuthMediation>
+```
+
+- **`<Source>`**: defaults to `Authorization: Bearer <token>`. A missing or `Basic` header fails with `authprovider.TokenMissing`; multiple `Authorization` headers fail with `authprovider.InvalidToken`. For custom headers, use a list variable (`request.header.x-partner-token.values`) to reject repeated headers.
+- **`<RequiredScopes>` / `<ExpectedAudiences>`**: space-separated; `<ExpectedAudiences>` overrides the provider's configured audiences.
+- **CRITICAL security rule (catch-all):** If NO `<Ingress>` rule matches, the request passes through **unverified** (`identity.*` unset). Always end `<Ingress>` rules with an unconditional catch-all rule (no `<Condition>`). Any `<Ingress>` rule placed *after* an unconditional rule is unreachable and rejected at deployment.
+- **`<ProtectedResourceMetadata enabled="true">`**: serves OAuth protected-resource metadata at `{BasePath}/.well-known/oauth-protected-resource`. Only valid on Ingress policies.
+
+### Form 2: Egress (`TargetEndpoint` Request Flow)
+Obtains a backend credential from an auth provider and attaches it to the target request. Contains **exactly 1 `<Egress>`** element.
+
+```xml
+<AuthMediation continueOnError="false" enabled="true" name="AMED-BackendCredential">
+  <Egress>
+    <AuthProvider>projects/{PROJECT}/locations/global/authProviders/backend-oauth</AuthProvider>
+  </Egress>
+</AuthMediation>
+```
+
+- **Caller token stripping:** When Egress attaches the backend credential, Apigee automatically strips the caller's `Authorization` header and any custom Ingress `<Source>` header unless `incomingAuthHeaderPreserved: true` is set on a non-`STATIC_SECRET` auth provider targeting a different header. If the target does NOT use Auth Manager credentials, strip caller tokens explicitly with `AssignMessage`.
+- **Note on `continueOnError="true"`:** On Egress, the policy step only selects the auth provider; credential retrieval happens on target send, so credential failure still faults with `authprovider.TargetAuthFailed` even when `continueOnError="true"`.
+
+### Flow Variables & Faults
+- **Read-only caller variables (set on Ingress success):** `identity.provider`, `identity.issuer`, `identity.principal`, `identity.clientId`, `identity.displayName`.
+- **Failure detail (writable):** `authprovider.{POLICY_NAME}.failure.reason`.
+- **Fault codes:** `authprovider.TokenMissing` (401), `authprovider.InvalidToken` (401), `authprovider.TargetAuthFailed`, `authprovider.AuthMediationMisplaced`, `authprovider.BindingInvalid`.
 
 ## JSONThreatProtection
 
@@ -575,7 +685,7 @@ Validates requests and responses against an **OpenAPI 3.0 or 3.1** (`1-18-0-apig
 - **LoadBalancer per-server `<Path>` (`1-18-0-apigee-12+`):** Each `<Server>` inside `<HTTPTargetConnection><LoadBalancer>` accepts an optional `<Path>` prefix (exposed in `loadbalancing.pathprefix`) so one `TargetEndpoint` can load balance/fail over across backends with different URL path prefixes.
 - **`GenerateJWT` / `GenerateJWS`:** Setting `b64` in `<AdditionalHeaders>` is rejected (`1-18-0-apigee-7+`; use `<UnencodedPayload>` in `GenerateJWS`); unset `AdditionalHeaders` variables with `<IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>` no longer fail (`1-18-0-apigee-11+`).
 - **Observability & Tracing:** Envoy `ext_proc` spans continue inbound W3C/B3 trace context (`processing_mode` analytics dimension); with OTel span semantics, each SSE `<EventFlow>` pass emits a `gcp.apigee.event_flow.response` span (`1-18-0-apigee-12+`); API hub **Insights** (`/apigee/api-hub/insights`, renamed from API insights) reports Semantic Cache & Model Armor metrics on the **AI performance** tab and MCP metrics on **Tool performance**; Cloud Monitoring's **Apigee API Health & Availability** dashboard is GA.
-- **Auth Manager (coming soon, Dec 2026):** Centralized org-level auth providers + `AuthMediation` policy for verifying incoming tokens and obtaining backend credentials without custom per-proxy token logic.
+- **Auth Manager (coming soon, Dec 2026):** Centralized org-level auth providers + [`AuthMediation`](#authmediation-policy-auth-manager--coming-soon-apigee-x-only-extensible) policy (Ingress/Egress + `<ProtectedResourceMetadata>`) for verifying incoming tokens and obtaining backend credentials without custom per-proxy token logic.
 
 ## GraphQL Policy
 

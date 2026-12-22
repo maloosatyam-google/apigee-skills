@@ -4,18 +4,41 @@ How to put Apigee in front of **MCP servers** (Model Context Protocol, JSON-RPC 
 streamable HTTP) so that agents get per-tool authorization, per-tool quota, business-rule
 limits and audit logging. The pattern comes from production MCP proxies.
 
-## 0. Root `<APIProxy>` Manifest: `<ProxyOperationMode>MCP</ProxyOperationMode>`
+## 0. Root `<APIProxy>` Manifest & Multiple MCP Servers per Hostname
 
-Declare `<ProxyOperationMode>MCP</ProxyOperationMode>` on `<APIProxy>` (`1-18-0-apigee-8+`, Nov 2026): Apigee automatically recognizes the proxy as an MCP proxy regardless of its basepath and formats gateway responses as JSON-RPC 2.0 envelopes. As of `1-18-0-apigee-13` (Dec 2026), Apigee X supports **multiple MCP servers on a single hostname** at distinct custom basepaths via dedicated `<ProxyOperationMode>MCP</ProxyOperationMode>` proxies (Apigee hybrid remains single-server at `/mcp`).
+Declare `<ProxyOperationMode>MCP</ProxyOperationMode>` on `<APIProxy>` (`1-18-0-apigee-8+`, Nov 2026): Apigee automatically recognizes the proxy as an MCP proxy regardless of its basepath and formats gateway responses as JSON-RPC 2.0 envelopes.
+
+### Multiple MCP Servers per Hostname (`1-18-0-apigee-13`, Dec 2026 — Apigee X Only)
+Apigee X supports **multiple MCP servers on a single hostname** at distinct custom basepaths via dedicated `<ProxyOperationMode>MCP</ProxyOperationMode>` proxies (Apigee hybrid remains single-server at fixed `/mcp`).
+
+For **Apigee-managed MCP data-plane proxies** (OpenAPI-backed MCP servers), the server is declared in **3 parts**:
+1. **Manifest (`apiproxy/<name>.xml`):** `<ProxyOperationMode>MCP</ProxyOperationMode>` on `<APIProxy>`.
+2. **ProxyEndpoint (`proxies/default.xml`):** unique normalized `<BasePath>` (e.g. `/payments/mcp`) — must start with `/`, cannot contain `?` or `#`, and Apigee normalizes trailing `/` and leading `//`.
+3. **TargetEndpoint (`targets/default.xml`):** points to the Apigee MCP data plane using **`https://{ORG}.mcp.apigee.internal{BASEPATH}`** (exact normalized path match with **NO trailing slash**, port omitted or `443`; `mcp.apigee.internal` is accepted but the `{ORG}.` prefix is preferred for trace attribution).
 
 ```xml
-<APIProxy revision="1" name="banking-mcp">
+<!-- apiproxy/payments-mcp.xml -->
+<APIProxy revision="1" name="payments-mcp">
   <ProxyOperationMode>MCP</ProxyOperationMode>
-  <DisplayName>banking-mcp</DisplayName>
-  <BasePaths>/banking/mcp</BasePaths>
+  <DisplayName>payments-mcp</DisplayName>
+  <BasePaths>/payments/mcp</BasePaths>
   ...
 </APIProxy>
+
+<!-- apiproxy/targets/default.xml (Apigee-managed MCP data plane) -->
+<TargetEndpoint name="default">
+  <HTTPTargetConnection>
+    <URL>https://{ORG}.mcp.apigee.internal/payments/mcp</URL>
+  </HTTPTargetConnection>
+</TargetEndpoint>
 ```
+
+**Rules, OAuth Discovery & Critical Gotchas for Multi-MCP Hostnames:**
+- **OpenAPI requirements:** Specs in `apiproxy/resources/oas/` MUST be **OpenAPI 3.0.0–3.0.3 ONLY** (OpenAPI 3.1 and Swagger 2.0 are NOT supported for MCP tool generation). The host in `servers.url` must exactly match an environment group hostname on which the proxy is deployed.
+- **Unique tool names per hostname:** Every `operationId` (MCP tool name) must be **unique across ALL MCP servers sharing the same hostname** — cross-proxy collisions fail asynchronously during MCP provisioning.
+- **Unique basepath per hostname:** Exactly 1 MCP `<BasePath>` per MCP proxy (+ optional `oauth-prm-endpoint`). Same-environment duplicate basepaths fail at deployment; cross-environment MCP duplicates fail asynchronously during provisioning; MCP vs non-MCP cross-env collisions resolve first-claim-wins.
+- **OAuth discovery (`oauth-prm-endpoint`):** MCP clients fetch `https://{HOSTNAME}/.well-known/oauth-protected-resource{BASEPATH}` via the `oauth-prm-endpoint` Proxy/Target endpoints (Apigee merges OAuth 2.0 / OIDC security schemes across every MCP server on the hostname). With upcoming **Auth Manager** (`AuthMediation` `<ProtectedResourceMetadata enabled="true">`), Apigee serves discovery metadata at `{BASEPATH}/.well-known/oauth-protected-resource`.
+- **CRITICAL deployment timing gotcha (1–2 min 404 after `READY`):** For custom basepaths (anything other than `/mcp`), Apigee deployment reports **`READY` BEFORE MCP provisioning completes** — requests return **HTTP 404 for 1–2 minutes after `READY`**. Always poll `tools/list` until HTTP 200 before routing traffic or running automated tests.
 
 ## 1. ParsePayload (`PP-`)
 

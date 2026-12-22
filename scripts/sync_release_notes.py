@@ -263,8 +263,13 @@ def call_vertex_gemini(project: str, location: str, model: str, notes: list, tar
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        print(f"Vertex AI request failed ({exc.code} {exc.reason}) for {url}:\n{err_body}", file=sys.stderr)
+        raise
     text = body["candidates"][0]["content"]["parts"][0]["text"]
     return json.loads(text)
 

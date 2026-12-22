@@ -86,6 +86,12 @@ for role in roles/cloudbuild.builds.editor roles/aiplatform.user roles/logging.l
     --quiet
 done
 
+run_cmd gcloud iam service-accounts add-iam-policy-binding "$SA_EMAIL" \
+  --project "$PROJECT" \
+  --member "serviceAccount:${SA_EMAIL}" \
+  --role "roles/iam.serviceAccountUser" \
+  --quiet
+
 if [[ -n "$TRIGGER_ID" ]]; then
   TARGET_URI="https://cloudbuild.googleapis.com/v1/projects/${PROJECT}/locations/${REGION}/triggers/${TRIGGER_ID}:run"
   BODY="{\"branchName\":\"${BRANCH}\"}"
@@ -93,6 +99,7 @@ else
   TARGET_URI="https://cloudbuild.googleapis.com/v1/projects/${PROJECT}/locations/${REGION}/builds"
   BODY=$(cat <<EOF
 {
+  "serviceAccount": "projects/${PROJECT}/serviceAccounts/${SA_EMAIL}",
   "steps": [
     {
       "name": "python:3.11-slim",

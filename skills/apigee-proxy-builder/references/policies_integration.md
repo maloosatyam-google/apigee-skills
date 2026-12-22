@@ -104,6 +104,57 @@ Send gRPC requests to external servers for custom processing. The server reads a
 </ExternalCallout>
 ```
 
+## Application Integration Policies (`SetIntegrationRequest` & `IntegrationCallout`)
+
+Invoke Google Cloud **Application Integration** workflows directly from an Apigee X proxy (deploy the proxy with a service account that has `roles/integrations.integrationInvoker`).
+
+- **`SetIntegrationRequest`**: constructs an integration request message (`<ProjectId>`, `<IntegrationName>`, `<IntegrationRegion>`, `<ApiTrigger>`, `<Parameters>`) for an `IntegrationEndpoint` target or an `IntegrationCallout` policy.
+- **`IntegrationCallout`**: executes an Application Integration trigger synchronously (`<AsyncExecution>false</AsyncExecution>`) or asynchronously (`true`) mid-flow while keeping your primary `<TargetEndpoint>` intact.
+
+```xml
+<SetIntegrationRequest name="SIR-PrepareOrderWorkflow">
+  <ProjectId>{organization.name}</ProjectId>
+  <IntegrationName>order-fulfillment</IntegrationName>
+  <IntegrationRegion>us-central1</IntegrationRegion>
+  <ApiTrigger>api_trigger/order_created</ApiTrigger>
+  <Parameters>
+    <Parameter name="orderId" type="string" ref="custom.orderId"/>
+  </Parameters>
+  <Request>integrationRequest</Request>
+</SetIntegrationRequest>
+
+<IntegrationCallout name="IC-RunOrderWorkflow">
+  <AsyncExecution>false</AsyncExecution>
+  <Request clearPayload="false">integrationRequest</Request>
+  <Response>integrationResponse</Response>
+  <Timeout>15000</Timeout>
+</IntegrationCallout>
+```
+
+## Dialogflow CX Webhook Policies (`ParseDialogflowRequest` & `SetDialogflowResponse`)
+
+Mediate Google Cloud **Dialogflow CX** webhook calls directly inside an Apigee X proxy without custom JSON parsing scripts:
+
+- **`ParseDialogflowRequest`**: parses an incoming Dialogflow CX webhook JSON payload into `dialogflow.*` flow variables (session parameters, fulfillment tag, page/intent info, user text).
+- **`SetDialogflowResponse`**: builds a Dialogflow CX webhook JSON response (`<FulfillmentResponse>`, `<SessionInfo>`, `<TargetPage>` / `<TargetFlow>`).
+
+```xml
+<ParseDialogflowRequest name="PDR-ParseWebhook">
+  <Source>request</Source>
+</ParseDialogflowRequest>
+
+<SetDialogflowResponse name="SDR-BuildWebhookReply">
+  <Destination>response</Destination>
+  <FulfillmentResponse>
+    <Messages>
+      <Message>
+        <Text>Order {custom.orderId} is currently {custom.orderStatus}.</Text>
+      </Message>
+    </Messages>
+  </FulfillmentResponse>
+</SetDialogflowResponse>
+```
+
 ## KeyValueMapOperations Policy
 
 Read, write, and delete persistent key-value data. KVMs provide runtime-mutable storage for configuration, credentials, and tokens.

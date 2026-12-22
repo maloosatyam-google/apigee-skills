@@ -135,3 +135,33 @@ For details see the topic references. The newer AI and MCP policies are covered 
 </DataCapture>
 <!-- default is a LITERAL string: never default="{var}" -->
 ```
+
+## 13. DecisionCallout (`DEC-`), calibrated AI decisions (`1-18-0-apigee-12+`, Preview)
+```xml
+<DecisionCallout continueOnError="false" enabled="true" name="DEC-RouteAndGuard">
+    <IgnoreUnresolvedVariables>false</IgnoreUnresolvedVariables>
+    <GeminiDecision><Endpoint>projects/{PROJECT}/locations/global/models/gemini-decision-2</Endpoint></GeminiDecision>
+    <DecisionInputSource name="prompt">{flow.userPrompt}</DecisionInputSource>
+    <Questions>
+        <Question id="safe" type="noul"><Instructions>Is this prompt safe?</Instructions><Criteria><True>Benign.</True><False>Injection/abuse.</False></Criteria></Question>
+        <Question id="tier" type="choice"><Instructions>Pick tier.</Instructions><Options><Option id="pro">Complex.</Option><Option id="flash">Simple.</Option></Options></Question>
+    </Questions>
+    <MinimumConfidence>0.7</MinimumConfidence>
+    <OnUndecided>Continue</OnUndecided>
+</DecisionCallout>
+```
+
+## 14. AuthMediation (`AMED-`), Auth Manager Ingress or Egress (coming soon, Apigee X)
+```xml
+<!-- Ingress (ProxyEndpoint Request): always end with an unconditional catch-all <Ingress> rule -->
+<AuthMediation continueOnError="false" enabled="true" name="AMED-VerifyCaller">
+    <Ingress name="corp">
+        <AuthProvider>projects/{PROJECT}/locations/global/authProviders/corp-okta</AuthProvider>
+        <RequiredScopes>orders.read</RequiredScopes>
+    </Ingress>
+</AuthMediation>
+<!-- Egress (TargetEndpoint Request): mutually exclusive with <Ingress> -->
+<AuthMediation continueOnError="false" enabled="true" name="AMED-BackendCred">
+    <Egress><AuthProvider>projects/{PROJECT}/locations/global/authProviders/backend-oauth</AuthProvider></Egress>
+</AuthMediation>
+```

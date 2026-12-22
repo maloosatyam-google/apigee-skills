@@ -1011,6 +1011,110 @@ class SecurityHardening(Base):
         py(API, "--out", out, "--name", "i", "--basepath", "/i", "--target", "http://10.0.0.5:8080")
         self.validate(out)
 
+    def test_auth_mediation_validation(self):
+        # 1. Valid Ingress (with catch-all + ProtectedResourceMetadata) + Egress (in TargetEndpoint)
+        #    also proves Ingress AuthMediation satisfies caller auth without VerifyAPIKey!
+        ok_dir = self.p("am_ok")
+        py(API, "--out", ok_dir, "--name", "am-ok", "--basepath", "/orders", "--target", "https://backend.example.com",
+           "--auth", "none")
+        ing_pol = self.p("AMED-VerifyCaller.xml")
+        with open(ing_pol, "w") as fh:
+            fh.write("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AuthMediation continueOnError="false" enabled="true" name="AMED-VerifyCaller">
+  <Ingress name="partner">
+    <Condition>proxy.pathsuffix MatchesPath "/partner/*"</Condition>
+    <AuthProvider>projects/my-proj/locations/global/authProviders/partner-idp</AuthProvider>
+    <Source>request.header.x-partner-token</Source>
+  </Ingress>
+  <Ingress name="corp">
+    <AuthProvider>projects/my-proj/locations/global/authProviders/corp-okta</AuthProvider>
+    <RequiredScopes>orders.read</RequiredScopes>
+  </Ingress>
+  <ProtectedResourceMetadata enabled="true">
+    <ResourceName>Orders API</ResourceName>
+    <ScopesSupported><Scope>orders.read</Scope></ScopesSupported>
+  </ProtectedResourceMetadata>
+</AuthMediation>
+""")
+        eg_pol = self.p("AMED-BackendCred.xml")
+        with open(eg_pol, "w") as fh:
+            fh.write("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AuthMediation continueOnError="false" enabled="true" name="AMED-BackendCred">
+  <Egress>
+    <AuthProvider>projects/my-proj/locations/global/authProviders/backend-oauth</AuthProvider>
+  </Egress>
+</AuthMediation>
+""")
+        py(EDIT, "add-policy", ok_dir, ing_pol)
+        py(EDIT, "add-policy", ok_dir, eg_pol)
+        py(EDIT, "attach", ok_dir, "AMED-VerifyCaller", "--flow", "PreFlow", "--phase", "Request")
+        py(EDIT, "attach", ok_dir, "AMED-BackendCred", "--endpoint", "targets/default.xml",
+           "--flow", "PreFlow", "--phase", "Request")
+        self.validate(ok_dir)
+
+        # 2. Invalid AuthMediation: both forms, missing AuthProvider, rule after catch-all,
+        #    ProtectedResourceMetadata on Egress, unsupported elements, and wrong endpoint placement
+        bad_dir = self.p("am_bad")
+        py(API, "--out", bad_dir, "--name", "am-bad", "--basepath", "/bad", "--target", "https://backend.example.com",
+           "--auth", "none")
+        bad_ing = self.p("AMED-BadIngress.xml")
+        with open(bad_ing, "w") as fh:
+            fh.write("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AuthMediation version="1" name="AMED-BadIngress">
+  <Description>not allowed</Description>
+  <Ingress name="r1">
+    <AuthProvider>projects/my-proj/locations/global/authProviders/corp</AuthProvider>
+  </Ingress>
+  <Ingress name="r1">
+    <Condition>proxy.pathsuffix MatchesPath "/partner/*"</Condition>
+  </Ingress>
+</AuthMediation>
+""")
+        bad_eg = self.p("AMED-BadEgress.xml")
+        with open(bad_eg, "w") as fh:
+            fh.write("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AuthMediation name="AMED-BadEgress">
+  <Egress/>
+  <ProtectedResourceMetadata enabled="true"/>
+</AuthMediation>
+""")
+        py(EDIT, "add-policy", bad_dir, bad_ing)
+        py(EDIT, "add-policy", bad_dir, bad_eg)
+        py(EDIT, "attach", bad_dir, "AMED-BadIngress", "--endpoint", "targets/default.xml",
+           "--flow", "PreFlow", "--phase", "Request")
+        py(EDIT, "attach", bad_dir, "AMED-BadEgress", "--flow", "PreFlow", "--phase", "Request")
+        r = py(VALIDATE, bad_dir, ok=False)
+        for expected in (
+            "unsupported 'version' attribute",
+            "unsupported <Description>",
+            "duplicate <Ingress> name 'r1'",
+            "missing required <AuthProvider>",
+            "after an unconditional catch-all rule",
+            "only valid on Ingress policies",
+            "(<Ingress>) is attached to a TargetEndpoint",
+            "(<Egress>) is attached to a ProxyEndpoint",
+        ):
+            self.assertIn(expected, r.stdout)
+
+        # 3. Ingress without unconditional catch-all emits security warning
+        warn_dir = self.p("am_warn")
+        py(API, "--out", warn_dir, "--name", "am-warn", "--basepath", "/w", "--target", "https://backend.example.com",
+           "--auth", "none")
+        warn_pol = self.p("AMED-NoCatchAll.xml")
+        with open(warn_pol, "w") as fh:
+            fh.write("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AuthMediation name="AMED-NoCatchAll">
+  <Ingress name="partner">
+    <Condition>proxy.pathsuffix MatchesPath "/partner/*"</Condition>
+    <AuthProvider>projects/my-proj/locations/global/authProviders/partner-idp</AuthProvider>
+  </Ingress>
+</AuthMediation>
+""")
+        py(EDIT, "add-policy", warn_dir, warn_pol)
+        py(EDIT, "attach", warn_dir, "AMED-NoCatchAll", "--flow", "PreFlow", "--phase", "Request")
+        r_warn = py(VALIDATE, warn_dir, "--strict", ok=False)
+        self.assertIn("no unconditional catch-all <Ingress> rule", r_warn.stdout)
+
 
 class BundleEdit(Base):
     def test_update_existing_proxy_locally(self):

@@ -50,8 +50,8 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 ERRORS, WARNINGS = [], []
-AUTH_TAGS = {"VerifyAPIKey", "OAuthV2", "VerifyJWT", "VerifyJWS", "VerifyIAM", "SAMLAssertion",
-             "BasicAuthentication", "HMAC", "AccessControl"}
+AUTH_TAGS = {"VerifyAPIKey", "OAuthV2", "VerifyJWT", "VerifyJWS", "VerifyIAM",
+             "SAMLAssertion", "ValidateSAMLAssertion", "BasicAuthentication", "HMAC", "AccessControl"}
 EVENTFLOW_ALLOWED_TAGS = {
     "DataCapture", "Javascript", "LLMTokenQuota", "MessageLogging",
     "PublishMessage", "RaiseFault", "SanitizeModelResponse",
@@ -263,7 +263,7 @@ def main():
             if not os.path.isfile(os.path.join(res_dir, scheme, ref)):
                 err(f"policy '{name}' references {scheme}://{ref} but resources/{scheme}/{ref} is missing")
 
-    security_checks(root_dir, kind, policies, attached)
+    security_checks(root_dir, kind, policies, attached, endpoints=endpoints)
     best_practice_checks(root_dir, policies, endpoints)
     ai_checks(policies, all_conditions, proxy_op_mode=proxy_op_mode,
               proxy_default_fmt=proxy_default_fmt, endpoints=endpoints)
@@ -453,12 +453,76 @@ def best_practice_checks(root_dir, policies, endpoints):
             err(f"ServiceCallout '{n}': the URL protocol cannot come from a variable ({url}) - use https://{{host}}{{path}}")
 
 
-def security_checks(root_dir, kind, policies, attached):
+def security_checks(root_dir, kind, policies, attached, endpoints=None):
     if kind == "apiproxy":
-        auth = [n for n, el in policies.items() if el.tag in AUTH_TAGS and n in attached]
+        auth = [
+            n for n, el in policies.items()
+            if n in attached and (
+                el.tag in AUTH_TAGS
+                or (el.tag == "AuthMediation" and el.find("Ingress") is not None)
+            )
+        ]
         if not auth:
-            warn("no authentication policy (VerifyAPIKey/OAuthV2/VerifyJWT/VerifyIAM/...) is attached - "
+            warn("no authentication policy (VerifyAPIKey/OAuthV2/VerifyJWT/VerifyIAM/AuthMediation/...) is attached - "
                  "the proxy is open to anyone (fine only for intentionally public APIs)")
+
+    # AuthMediation policy structural & placement checks
+    ep_attachments = {}
+    for label, ep in (endpoints or []):
+        for st in ep.iter("Step"):
+            sname = text(st, "Name")
+            if sname:
+                ep_attachments.setdefault(sname, set()).add(ep.tag)
+    for n, el in policies.items():
+        if el.tag != "AuthMediation":
+            continue
+        if el.get("version") is not None:
+            err(f"AuthMediation '{n}' sets unsupported 'version' attribute (rejected at deployment)")
+        for bad_child in ("Description", "Properties", "FaultRules"):
+            if el.find(bad_child) is not None:
+                err(f"AuthMediation '{n}' uses unsupported <{bad_child}> element (rejected at deployment)")
+        ingresses = el.findall("Ingress")
+        egresses = el.findall("Egress")
+        prms = el.findall("ProtectedResourceMetadata")
+        if ingresses and egresses:
+            err(f"AuthMediation '{n}' cannot define both <Ingress> and <Egress> - use separate policies")
+        elif not ingresses and not egresses:
+            err(f"AuthMediation '{n}' must define either 1-10 <Ingress> rules or 1 <Egress> element")
+        if len(ingresses) > 10:
+            err(f"AuthMediation '{n}' defines {len(ingresses)} <Ingress> rules (maximum is 10)")
+        if len(egresses) > 1:
+            err(f"AuthMediation '{n}' defines {len(egresses)} <Egress> elements (maximum is 1)")
+        if len(prms) > 1:
+            err(f"AuthMediation '{n}' defines {len(prms)} <ProtectedResourceMetadata> elements (maximum is 1)")
+        if prms and egresses and not ingresses:
+            err(f"AuthMediation '{n}' <ProtectedResourceMetadata> is only valid on Ingress policies, not Egress")
+        seen_unconditional = False
+        seen_rnames = set()
+        for idx, ing in enumerate(ingresses, 1):
+            rname = (ing.get("name") or "").strip()
+            if rname:
+                if rname in seen_rnames:
+                    err(f"AuthMediation '{n}' has duplicate <Ingress> name '{rname}'")
+                seen_rnames.add(rname)
+            if not text(ing, "AuthProvider"):
+                err(f"AuthMediation '{n}' <Ingress> rule #{idx} is missing required <AuthProvider>")
+            cond = text(ing, "Condition")
+            if seen_unconditional:
+                err(f"AuthMediation '{n}' <Ingress> rule #{idx} appears after an unconditional catch-all rule "
+                    f"(unreachable; rejected at deployment)")
+            elif not cond:
+                seen_unconditional = True
+        if ingresses and not seen_unconditional:
+            warn(f"AuthMediation '{n}' has no unconditional catch-all <Ingress> rule - unmatched requests "
+                 f"pass through unverified without setting identity.*")
+        for eg in egresses:
+            if not text(eg, "AuthProvider"):
+                err(f"AuthMediation '{n}' <Egress> is missing required <AuthProvider>")
+        attached_eps = ep_attachments.get(n, set())
+        if ingresses and not egresses and "TargetEndpoint" in attached_eps:
+            err(f"AuthMediation '{n}' (<Ingress>) is attached to a TargetEndpoint - attach to ProxyEndpoint Request flow")
+        if egresses and not ingresses and "ProxyEndpoint" in attached_eps:
+            err(f"AuthMediation '{n}' (<Egress>) is attached to a ProxyEndpoint - attach to TargetEndpoint Request flow")
     for d, _, files in os.walk(root_dir):
         for f in files:
             if not f.endswith((".xml", ".js", ".py", ".properties", ".json")):

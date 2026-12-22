@@ -33,7 +33,7 @@ Every file in `policies/` is listed in the manifest `<Policies>` and attached by
 `jsc://`/`oas://`/... resource exists and is listed in `<Resources>`. `bundle_edit.py` keeps these in sync.
 
 ## 3. Policy naming: `<PREFIX>-<Purpose>`, file name == `name` attribute
-`VA` VerifyAPIKey · `OA` OAuthV2 · `JWT` VerifyJWT/GenerateJWT · `DJWT` DecodeJWT · `SA` SpikeArrest · `Q`/`QC` Quota ·
+`VA` VerifyAPIKey · `OA` OAuthV2 · `AMED` AuthMediation · `JWT` VerifyJWT/GenerateJWT · `DJWT` DecodeJWT · `SA` SpikeArrest · `Q`/`QC` Quota ·
 `AM` AssignMessage · `EV` ExtractVariables · `JS` JavaScript · `PY` PythonScript · `KVM` KeyValueMapOperations ·
 `SC` ServiceCallout · `FC` FlowCallout · `RF` RaiseFault · `RC` ResponseCache · `LC`/`PC`/`IC` cache ·
 `ML` MessageLogging · `DC` DataCapture · `CORS` · `JTP`/`XTP` threat protection · `OAS` OASValidation ·
@@ -62,7 +62,7 @@ Every file in `policies/` is listed in the manifest `<Policies>` and attached by
 - Telemetry headers `x-gateway-*` (Apigee strips `x-apigee-*`).
 
 ## 6. MCP / Tools Gateway conventions
-- Declare `<ProxyOperationMode>MCP</ProxyOperationMode>` on `<APIProxy>` (`1-18-0-apigee-8+`: recognized as an MCP proxy regardless of basepath and formats responses as JSON-RPC 2.0 envelopes; `1-18-0-apigee-13+` supports **multiple MCP servers per hostname** on Apigee X at distinct custom basepaths).
+- Declare `<ProxyOperationMode>MCP</ProxyOperationMode>` on `<APIProxy>` (`1-18-0-apigee-8+`: recognized as an MCP proxy regardless of basepath and formats responses as JSON-RPC 2.0 envelopes; `1-18-0-apigee-13+` supports **multiple MCP servers per hostname** on Apigee X at unique normalized `<BasePath>`s with Apigee-managed target URL `https://{ORG}.mcp.apigee.internal{BASEPATH}` (no trailing slash), OpenAPI **3.0.0–3.0.3 only**, unique `operationId` across all MCP servers on the hostname, OAuth discovery at `/.well-known/oauth-protected-resource{BASEPATH}`, and a **1–2 min HTTP 404 window after `READY`** while custom-basepath MCP provisioning finishes — poll `tools/list` until 200).
 - `ParsePayload` first (`Protocol=MCP` accepts `server/discover` and `notifications/roots/list_changed` in `1-18-0-apigee-11+`), a JSON-RPC method allowlist (`-32601` otherwise), VerifyAPIKey + product Quota on `tools/*` only.
 - Per-tool entitlement from product `payloadOperationGroup` operations `tools/call/<tool>`.
 - Gateway-generated JSON-RPC responses echo the request `id` with its original JSON type; business limits return

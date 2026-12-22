@@ -109,12 +109,13 @@ For limits in a **REST** proxy behind an MCP server that forwards the caller's k
 
 For **semantic risk & prompt-injection guardrails** on free-text MCP tool arguments (in addition to deterministic numeric/schema limits), Apigee X `1-18-0-apigee-12+` (Preview) offers **`DecisionCallout`** (`<DecisionInputSource name="tool_args">` with `noul` + `score` questions; keep `continueOnError="false"` and `<IgnoreUnresolvedVariables>false</IgnoreUnresolvedVariables>`, see [`policies_ai_gateway.md`](../apigee-proxy-builder/references/policies_ai_gateway.md#9-decisioncallout-ai-decision--preview-1-18-0-apigee-12)).
 
-## 4. Generated MCP servers (Apigee API hub)
-Apigee can expose any OpenAPI-described proxy as an MCP server (tools generated from operations). Apply the same
-governance: register the spec in API hub, enable MCP, and protect it with API products listing the generated
-`tools/call/<operationId>` operations. Hand-built proxies (above) give full control over argument limits.
-Build the REST proxy itself with [`apigee-proxy-builder`](../apigee-proxy-builder/SKILL.md).
+## 4. Generated & Multiple MCP servers per hostname (Apigee X)
+Apigee X can expose OpenAPI-described proxies as MCP servers (tools generated from operations) and, as of `1-18-0-apigee-13` (Dec 2026), supports **multiple MCP servers on a single hostname** at unique custom basepaths (Apigee hybrid remains single-server at `/mcp`). Protect generated servers with the same per-tool `payloadOperationGroup` API products listing `tools/call/<operationId>`. Build the REST proxy itself with [`apigee-proxy-builder`](../apigee-proxy-builder/SKILL.md).
 
+- **3-part declaration (Apigee-managed MCP data plane):** `<ProxyOperationMode>MCP</ProxyOperationMode>` on `<APIProxy>`, unique normalized `<BasePath>` (starts with `/`, no `?`/`#`, no trailing `/`), and `<TargetEndpoint>` URL **`https://{ORG}.mcp.apigee.internal{BASEPATH}`** (exact normalized path match with NO trailing slash).
+- **OpenAPI 3.0.0–3.0.3 ONLY:** OpenAPI 3.1 and Swagger 2.0 are **not** supported for MCP tool generation. `servers.url` host must match an environment group hostname, and **`operationId` (tool names) must be unique across ALL MCP servers sharing the same hostname** (conflicts fail asynchronously during MCP provisioning).
+- **OAuth discovery:** MCP clients fetch `https://{HOSTNAME}/.well-known/oauth-protected-resource{BASEPATH}` via `oauth-prm-endpoint` (Apigee merges OAuth 2.0 / OIDC schemes across all MCP servers on the hostname); upcoming Auth Manager `AuthMediation` (`<ProtectedResourceMetadata enabled="true">`) also serves OAuth discovery metadata.
+- **CRITICAL deployment gotcha (`READY` ≠ provisioned):** For custom basepaths (other than `/mcp`), Apigee reports **`READY` before MCP provisioning completes** — calls return **HTTP 404 for 1–2 minutes after `READY`**. Poll `tools/list` until HTTP 200 before sending traffic or running tests.
 - **Tool argument placement (Apigee X):** OpenAPI `in: header` parameters are sent as request headers, `in: cookie` parameters are sent in the `Cookie` header, and `in: query`/`in: path` remain in query/path (all still appear uniformly in the tool's `inputSchema`, percent-encoded per RFC 3986). **Cookie caveat:** supplying any `in: cookie` argument replaces the outgoing `Cookie` header with *only* declared cookie parameters — declare every cookie your backend requires. Redeploy existing MCP proxies to adopt this routing.
 - **Expanded tool capacity (Apigee X):** The previous fixed 1,000-tool per-org limit is removed; capacity is now size-bounded by OpenAPI spec file size, MCP proxy bundle size, and `tools/list` response size per hostname.
 
@@ -135,4 +136,5 @@ Re-run the test matrix in [references/mcp_rest_bridge.md](references/mcp_rest_br
 | `tools/list` shows tools the persona cannot call | Expected: the MCP server lists all tools; calls are enforced. Filter the list in the server if needed |
 | 401 for an allowed tool | Product operation name differs from `tools/call/<exact tool name>` (case-sensitive), or product not in this env |
 | 401/403 from Cloud Run | Missing `--sa`, SA lacks `run.invoker`, or audience is not `scheme://host` |
+| 404 right after deploy reports `READY` (custom basepath) | Apigee X reports `READY` before custom-basepath MCP provisioning finishes (takes 1–2 min) — poll `tools/list` until 200; also verify target URL matches `https://{ORG}.mcp.apigee.internal{BASEPATH}` with no trailing slash and unique `operationId`s across the hostname |
 | Limit never triggers | Argument not numeric in the request (`type="double"` extraction fails) or product name in the condition differs |
