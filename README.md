@@ -31,23 +31,42 @@ flowchart LR
 
 ## Install & Import Guide
 
-Clone this repository once, then install into your preferred AI coding agent(s):
+### One-Liner Install with Daily Auto-Updates (Recommended)
+
+Install directly from GitHub into `~/.apigee-skills`, link into your IDE(s), and enable a **daily automatic `git pull --ff-only`** (macOS `launchd` / Linux `cron`, daily at 09:30 + login; skips safely if you have local edits):
+
+```bash
+# Google Antigravity (global plugin + daily auto-update)
+curl -fsSL https://raw.githubusercontent.com/maloosatyam-google/apigee-skills/main/install.sh | bash -s -- --auto-update
+
+# Add any additional IDEs (symlinked so every daily pull updates all IDEs automatically):
+~/.apigee-skills/install.sh --claude ~  --link --auto-update   # Claude Code
+~/.apigee-skills/install.sh --copilot ~ --link --auto-update   # GitHub Copilot (user profile)
+~/.apigee-skills/install.sh --gemini ~  --link --auto-update   # Gemini CLI
+~/.apigee-skills/install.sh --codex ~   --link --auto-update   # OpenAI Codex / Cursor / Windsurf
+
+# Manual update anytime, or disable scheduled pulls:
+~/.apigee-skills/install.sh --update
+~/.apigee-skills/install.sh --disable-auto-update
+```
+
+Or clone the repository manually first:
 
 ```bash
 git clone git@github.com:maloosatyam-google/apigee-skills.git
 cd apigee-skills
 ```
 
-| Agent / IDE | User / Global Install | Project / Workspace Install | Loaded Artifacts |
+| Agent / IDE | User / Global Install (add `--link --auto-update` to auto-pull daily) | Project / Workspace Install | Loaded Artifacts |
 |---|---|---|---|
-| **Google Antigravity** (App, IDE, `agy` CLI) | `./install.sh` or `agy plugin install .` | `./install.sh --project /path/to/workspace` | 5 skills, 2 path-scoped rules, 2 subagents |
-| **Claude Code** | `./install.sh --claude ~` | `./install.sh --claude /path/to/repo` or `claude --plugin-dir .` | 5 skills, 2 path-scoped rules, 2 subagents |
-| **GitHub Copilot** (VS Code, CLI, Cloud Agent) | `./install.sh --copilot ~` | `./install.sh --copilot /path/to/repo` | 5 skills, 2 `.instructions.md` rules, 2 `.agent.md` agents |
-| **Gemini CLI** | `./install.sh --gemini ~` or `gemini extensions install .` | `./install.sh --gemini /path/to/repo` | 5 skills, 2 rules, 2 agents |
-| **OpenAI Codex / Cursor / Windsurf** | `./install.sh --codex ~` | `./install.sh --codex /path/to/repo` | 5 skills (`.agents/skills/`) |
+| **Google Antigravity** (App, IDE, `agy` CLI) | `./install.sh --auto-update` or `agy plugin install .` | `./install.sh --project /path/to/workspace` | 5 skills, 2 path-scoped rules, 2 subagents |
+| **Claude Code** | `./install.sh --claude ~ --link --auto-update` | `./install.sh --claude /path/to/repo` or `claude --plugin-dir .` | 5 skills, 2 path-scoped rules, 2 subagents |
+| **GitHub Copilot** (VS Code, CLI, Cloud Agent) | `./install.sh --copilot ~ --link --auto-update` | `./install.sh --copilot /path/to/repo` | 5 skills, 2 `.instructions.md` rules, 2 `.agent.md` agents |
+| **Gemini CLI** | `./install.sh --gemini ~ --link --auto-update` or `gemini extensions install .` | `./install.sh --gemini /path/to/repo` | 5 skills, 2 rules, 2 agents |
+| **OpenAI Codex / Cursor / Windsurf** | `./install.sh --codex ~ --link --auto-update` | `./install.sh --codex /path/to/repo` | 5 skills (`.agents/skills/`) |
 | **Any custom path** | — | `./install.sh --target /path/to/skills` | 5 skills |
 
-Pass `--force` to overwrite an existing installation, or `--copy` with `./install.sh` to copy instead of symlinking the global Antigravity plugin. You can also run any script in `skills/*/scripts/` directly without an agent.
+Flags: `--link` symlinks skills/rules (so `git pull` refreshes IDEs immediately), `--copy` forces copies instead of symlinks, `--force` overwrites existing files, `--auto-update` schedules a daily local pull (`--update-hour H`, default `9` -> `09:30` + login), `--update` pulls + refreshes registered targets immediately, and `--disable-auto-update` removes the schedule. You can also run any script in `skills/*/scripts/` directly without an agent.
 
 ---
 
@@ -232,7 +251,8 @@ install.sh                   multi-agent installer (Antigravity, Claude Code, Co
 cloudbuild.release-notes.yaml Cloud Build pipeline to sync Apigee release notes into the skills
 scripts/
   sync_release_notes.py      checks Apigee release notes Atom feed & applies/verifies updates via Vertex AI Gemini
-  setup_cloud_scheduler.sh   provisions the weekly Google Cloud Scheduler job (`0 9 * * 1`)
+  setup_cloud_scheduler.sh   provisions the daily Google Cloud Scheduler + Cloud Build sync (`0 9 * * *`, optional GitHub PR/main push)
+  update_skills.sh           safe local `git pull --ff-only` + registered IDE target refresher (used by `--auto-update`)
   release_notes_state.json   tracks the last synced Apigee X release date & version
 skills/
   apigee-proxy-builder/      core + REST: SKILL.md, references/ (26 docs), recommend_policies.py, scaffold_api_proxy.py, scaffold_shared_flow.py, validate_bundle.py, deploy_bundle.sh
@@ -246,18 +266,28 @@ examples/specs/              sample OpenAPI spec
 tests/                       offline test suite + mock Apigee management API
 ```
 
-## Keeping Skills Synced with Apigee Release Notes (Google Cloud Scheduler)
+## Keeping Skills Synced End-to-End (Apigee Release Notes → GitHub → IDEs)
 
-To automatically monitor [Apigee release notes](https://docs.cloud.google.com/apigee/docs/release-notes) and update these skills when new Apigee X policies or features ship:
+1. **GitHub repo side (Google Cloud Scheduler + Cloud Build — daily at 9:00 AM):** checks [Apigee release notes](https://docs.cloud.google.com/apigee/docs/release-notes), applies verified skill updates via Vertex AI Gemini, runs `tests/test_skills.py && make lint`, and optionally pushes changes to GitHub (`--push-mode pr` to open a PR, or `--push-mode main` to push directly to `main`):
 
 ```bash
 # 1. Check locally for any new Apigee X release notes since scripts/release_notes_state.json:
 python3 scripts/sync_release_notes.py --check
 
-# 2. Preview or provision the weekly Monday 9:00 AM Google Cloud Scheduler + Cloud Build job:
-./scripts/setup_cloud_scheduler.sh --project my-gcp-project --region us-central1 --dry-run
-./scripts/setup_cloud_scheduler.sh --project my-gcp-project --region us-central1
+# 2. (One-time, to enable automatic GitHub pushes/PRs) Store a fine-grained GitHub PAT
+#    (Contents: Read & Write; add Pull requests: Read & Write for --push-mode pr) in Secret Manager:
+printf '%s' "$GITHUB_PAT" | gcloud secrets create github-apigee-skills-pat \
+  --project my-gcp-project --data-file=-
+
+# 3. Preview or provision the daily 9:00 AM Cloud Scheduler + Cloud Build job:
+./scripts/setup_cloud_scheduler.sh --project my-gcp-project --region us-central1 \
+  --github-secret github-apigee-skills-pat --push-mode pr --dry-run
+./scripts/setup_cloud_scheduler.sh --project my-gcp-project --region us-central1 \
+  --github-secret github-apigee-skills-pat --push-mode pr
+# Or use --push-mode main to push verified commits directly to main without a PR.
 ```
+
+2. **Developer IDE side (daily at 9:30 AM + login):** any developer who installed with `--auto-update` automatically pulls the latest verified commits from `main` via `scripts/update_skills.sh` and refreshes all symlinked/registered IDEs.
 
 ## Development
 

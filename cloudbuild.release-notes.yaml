@@ -1,17 +1,28 @@
-# Cloud Build pipeline invoked weekly by Google Cloud Scheduler to check
+# Cloud Build pipeline invoked daily by Google Cloud Scheduler to check
 # https://docs.cloud.google.com/apigee/docs/release-notes and update apigee-skills.
 #
-# Manual test run:
-#   gcloud builds submit --config=cloudbuild.release-notes.yaml --substitutions=_PUSH_CHANGES=false .
+# Manual dry-run (no push):
+#   gcloud builds submit --config=cloudbuild.release-notes.yaml --substitutions=_PUSH_MODE=none .
+#
+# Automated push to PR branch or main (requires a Secret Manager GitHub PAT secret):
+#   gcloud builds submit --config=cloudbuild.release-notes.yaml \
+#     --substitutions=_PUSH_MODE=pr,_GITHUB_SECRET=github-apigee-skills-pat,_REPO_SLUG=owner/apigee-skills .
 
 substitutions:
   _LOCATION: us-central1
   _MODEL: gemini-2.5-pro
-  _PUSH_CHANGES: "false"
+  _PUSH_MODE: "none"       # none | pr | main
   _TARGET_BRANCH: main
+  _GITHUB_SECRET: github-apigee-skills-pat
+  _REPO_SLUG: maloosatyam-google/apigee-skills
 
 options:
   logging: CLOUD_LOGGING_ONLY
+
+availableSecrets:
+  secretManager:
+    - versionName: projects/$PROJECT_ID/secrets/${_GITHUB_SECRET}/versions/latest
+      env: GITHUB_TOKEN
 
 steps:
   - name: python:3.11-slim
@@ -26,29 +37,65 @@ steps:
           --location "${_LOCATION}" \
           --model "${_MODEL}"
         python3 tests/test_skills.py
-        bash -n skills/apigee-proxy-builder/scripts/deploy_bundle.sh install.sh scripts/setup_cloud_scheduler.sh
+        bash -n skills/apigee-proxy-builder/scripts/deploy_bundle.sh install.sh scripts/update_skills.sh scripts/setup_cloud_scheduler.sh
 
-  - name: gcr.io/cloud-builders/git
-    id: commit-updates
+  - name: python:3.11-slim
+    id: commit-and-push-updates
     entrypoint: bash
+    secretEnv: ['GITHUB_TOKEN']
     args:
       - -ceu
       - |
+        apt-get update && apt-get install -y --no-install-recommends git
         if [[ -z "$$(git status --porcelain)" ]]; then
           echo "No new Apigee release note updates required."
           exit 0
         fi
         git status -s
         git diff --stat
-        if [[ "${_PUSH_CHANGES}" != "true" ]]; then
-          echo "_PUSH_CHANGES is ${_PUSH_CHANGES}; skipping git push."
+        if [[ "${_PUSH_MODE}" == "none" ]]; then
+          echo "_PUSH_MODE is none; skipping git push."
           exit 0
         fi
         git config user.name "apigee-skills-release-sync[bot]"
         git config user.email "apigee-skills-release-sync@${PROJECT_ID}.iam.gserviceaccount.com"
-        BRANCH="chore/release-notes-sync-$$(date -u +%Y%m%d)"
-        git checkout -B "$$BRANCH"
         git add skills/ rules/ scripts/release_notes_state.json
-        git commit -m "chore(skills): sync Apigee X release notes ($$(date -u +%Y-%m-%d))"
-        git push -u origin "$$BRANCH"
-
+        if git diff --cached --quiet; then
+          echo "No staged skill changes to push."
+          exit 0
+        fi
+        export TODAY="$$(date -u +%Y-%m-%d)"
+        git commit -m "chore(skills): sync Apigee X release notes ($${TODAY})"
+        AUTH_B64="$$(printf 'x-access-token:%s' "$$GITHUB_TOKEN" | base64 | tr -d '\n')"
+        if [[ "${_PUSH_MODE}" == "main" ]]; then
+          git -c http.extraHeader="Authorization: Basic $${AUTH_B64}" push origin "HEAD:${_TARGET_BRANCH}"
+          exit 0
+        fi
+        export PR_BRANCH="chore/release-notes-sync-$$(date -u +%Y%m%d)"
+        git checkout -B "$$PR_BRANCH"
+        git -c http.extraHeader="Authorization: Basic $${AUTH_B64}" push -f origin "HEAD:$${PR_BRANCH}"
+        python3 - <<'PY'
+        import json, os, urllib.error, urllib.request
+        url = "https://api.github.com/repos/${_REPO_SLUG}/pulls"
+        payload = json.dumps({
+            "title": f"chore(skills): sync Apigee X release notes ({os.environ['TODAY']})",
+            "head": os.environ["PR_BRANCH"],
+            "base": "${_TARGET_BRANCH}",
+            "body": "Automated Apigee X release-notes sync verified by `tests/test_skills.py` and `make lint`.",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                print("Opened PR:", json.loads(resp.read()).get("html_url", ""))
+        except urllib.error.HTTPError as exc:
+            print("GitHub PR API returned:", exc.code, exc.read().decode("utf-8", "replace"))
+        PY

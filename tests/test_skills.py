@@ -1502,6 +1502,94 @@ class InstallScript(Base):
         self.assertTrue(os.path.isfile(os.path.join(raw, "apigee-proxy-builder/SKILL.md")))
         self.assertEqual(len([d for d in os.listdir(raw) if os.path.isdir(os.path.join(raw, d))]), 5)
 
+    def test_install_link_auto_update_and_pull_resync(self):
+        import platform
+        # Build an isolated bare remote + local checkout so we can test git pull + IDE target resync offline
+        bare = self.p("remote.git")
+        work = self.p("work")
+        clone = self.p("local-checkout")
+        home = self.p("home")
+        state_dir = os.path.join(home, ".config/apigee-skills")
+        os.makedirs(home, exist_ok=True)
+
+        run("git", "init", "--bare", bare)
+        run("git", "init", "-b", "main", work)
+        run("git", "-C", work, "config", "user.name", "Test")
+        run("git", "-C", work, "config", "user.email", "test@example.com")
+        shutil.copy2(os.path.join(ROOT, "install.sh"), os.path.join(work, "install.sh"))
+        os.makedirs(os.path.join(work, "scripts"), exist_ok=True)
+        shutil.copy2(os.path.join(ROOT, "scripts/update_skills.sh"), os.path.join(work, "scripts/update_skills.sh"))
+        os.makedirs(os.path.join(work, "skills/apigee-proxy-builder"), exist_ok=True)
+        with open(os.path.join(work, "skills/apigee-proxy-builder/SKILL.md"), "w") as f:
+            f.write("---\nname: apigee-proxy-builder\n---\nv1\n")
+        os.makedirs(os.path.join(work, "rules"), exist_ok=True)
+        with open(os.path.join(work, "rules/apigee_proxy_standards.md"), "w") as f:
+            f.write("# v1\n")
+        os.makedirs(os.path.join(work, "agents"), exist_ok=True)
+        with open(os.path.join(work, "agents/apigee-architect.md"), "w") as f:
+            f.write("---\nname: apigee-architect\nmainAgent: false\n---\nAgent v1\n")
+        run("git", "-C", work, "add", ".")
+        run("git", "-C", work, "commit", "-m", "v1")
+        run("git", "-C", work, "remote", "add", "origin", bare)
+        run("git", "-C", work, "push", "-u", "origin", "main")
+        run("git", "clone", "-b", "main", bare, clone)
+
+        env = {
+            "HOME": home,
+            "PATH": os.environ.get("PATH", ""),
+            "APIGEE_SKILLS_STATE_DIR": state_dir,
+            "APIGEE_SKILLS_NO_SCHEDULER_EXEC": "1",
+        }
+        # Install Claude Code with --link + --auto-update (skills/rules symlinked, portable agent generated)
+        run("bash", os.path.join(clone, "install.sh"), "--claude", home, "--link", "--auto-update",
+            "--update-hour", "8", env=env)
+        skill_dst = os.path.join(home, ".claude/skills/apigee-proxy-builder")
+        agent_dst = os.path.join(home, ".claude/agents/apigee-architect.md")
+        self.assertTrue(os.path.islink(skill_dst))
+        self.assertTrue(os.path.isfile(agent_dst))
+        self.assertIn("Agent v1", open(agent_dst).read())
+        self.assertNotIn("mainAgent:", open(agent_dst).read())
+        if platform.system() == "Darwin":
+            plist = os.path.join(home, "Library/LaunchAgents/com.apigee-skills.autoupdate.plist")
+            self.assertTrue(os.path.isfile(plist))
+            self.assertIn("<integer>8</integer>", open(plist).read())
+        else:
+            cron_file = os.path.join(state_dir, "autoupdate.cron")
+            self.assertTrue(os.path.isfile(cron_file))
+            self.assertIn("30 8 * * *", open(cron_file).read())
+
+        # Push v2 to remote and verify update_skills.sh pulls + refreshes both symlinked skill and portable agent
+        with open(os.path.join(work, "skills/apigee-proxy-builder/SKILL.md"), "w") as f:
+            f.write("---\nname: apigee-proxy-builder\n---\nv2\n")
+        with open(os.path.join(work, "agents/apigee-architect.md"), "w") as f:
+            f.write("---\nname: apigee-architect\nmainAgent: false\n---\nAgent v2\n")
+        run("git", "-C", work, "add", ".")
+        run("git", "-C", work, "commit", "-m", "v2")
+        run("git", "-C", work, "push", "origin", "main")
+
+        run("bash", os.path.join(clone, "scripts/update_skills.sh"), "--repo", clone, env=env)
+        self.assertIn("v2", open(os.path.join(skill_dst, "SKILL.md")).read())
+        self.assertIn("Agent v2", open(agent_dst).read())
+
+        # Dirty working tree must NOT be clobbered by auto-update
+        with open(os.path.join(clone, "rules/apigee_proxy_standards.md"), "w") as f:
+            f.write("# local edit\n")
+        with open(os.path.join(work, "skills/apigee-proxy-builder/SKILL.md"), "w") as f:
+            f.write("---\nname: apigee-proxy-builder\n---\nv3\n")
+        run("git", "-C", work, "add", ".")
+        run("git", "-C", work, "commit", "-m", "v3")
+        run("git", "-C", work, "push", "origin", "main")
+        r_dirty = run("bash", os.path.join(clone, "scripts/update_skills.sh"), "--repo", clone, env=env)
+        self.assertIn("local modifications", r_dirty.stdout)
+        self.assertIn("v2", open(os.path.join(skill_dst, "SKILL.md")).read())
+
+        # Disable auto-update cleans up scheduler artifact
+        run("bash", os.path.join(clone, "install.sh"), "--disable-auto-update", env=env)
+        if platform.system() == "Darwin":
+            self.assertFalse(os.path.exists(os.path.join(home, "Library/LaunchAgents/com.apigee-skills.autoupdate.plist")))
+        else:
+            self.assertFalse(os.path.exists(os.path.join(state_dir, "autoupdate.cron")))
+
 
 class ReleaseNotesSync(Base):
     def test_sync_release_notes_and_scheduler_setup(self):
@@ -1538,10 +1626,25 @@ class ReleaseNotesSync(Base):
         r2 = py(sync, "--state-file", state_file, "--feed-url", feed, "--json")
         self.assertEqual(json.loads(r2.stdout)["new_entries_count"], 0)
 
-        # Verify setup_cloud_scheduler.sh --dry-run
+        # Verify setup_cloud_scheduler.sh --dry-run (default daily, PR push mode, main push mode, and validation)
         dr = run("bash", sched, "--project", "my-gcp-project", "--region", "us-central1", "--dry-run")
         self.assertIn("gcloud scheduler jobs create http apigee-release-notes-sync", dr.stdout)
         self.assertIn("Asia/Kolkata", dr.stdout)
+        self.assertIn("serviceAccounts/apigee-skills-sync@my-gcp-project.iam.gserviceaccount.com", dr.stdout)
+
+        dr_pr = run("bash", sched, "--project", "my-gcp-project", "--region", "us-central1",
+                    "--github-secret", "my-gh-pat", "--push-mode", "pr", "--dry-run")
+        self.assertIn("secretmanager.googleapis.com", dr_pr.stdout)
+        self.assertIn("roles/secretmanager.secretAccessor", dr_pr.stdout)
+        self.assertIn("availableSecrets", dr_pr.stdout)
+        self.assertIn("GITHUB_TOKEN", dr_pr.stdout)
+        self.assertIn("/pulls", dr_pr.stdout)
+
+        dr_main = run("bash", sched, "--project", "my-gcp-project", "--region", "us-central1",
+                      "--github-secret", "my-gh-pat", "--push-mode", "main", "--dry-run")
+        self.assertIn("push origin HEAD:main", dr_main.stdout)
+
+        run("bash", sched, "--project", "my-gcp-project", "--push-mode", "main", "--dry-run", ok=False)
 
 
 class PlainEnglishAdvisor(Base):
